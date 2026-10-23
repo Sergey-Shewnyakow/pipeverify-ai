@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pipeverify-ai"
+version = "0.1.0"
+description = "Deterministic research prototype for pipeline verification"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic==2.14.0",
+  "duckdb==1.5.6",
+]
+
+[project.optional-dependencies]
+agents = ["langgraph==1.2.14", "openai==2.54.0", "python-dotenv==1.2.4"]
+web = ["fastapi==0.143.0", "uvicorn==0.54.0", "langgraph==1.2.14", "openai==2.54.0", "python-dotenv==1.2.4", "psycopg[binary]>=3.3.6,<4", "clickhouse-connect>=1.11,<2", "cryptography>=46,<47"]
+db = ["psycopg[binary]>=3.3.6,<4", "clickhouse-connect>=1.11,<2", "cryptography>=46,<47"]
+test = ["pytest==9.1.1", "langgraph==1.2.14", "fastapi==0.143.0", "httpx==0.28.1", "openai==2.54.0", "python-dotenv==1.2.4", "psycopg[binary]>=3.3.6,<4", "clickhouse-connect>=1.11,<2", "cryptography>=46,<47"]
+db-test = ["pytest==9.1.1", "fastapi==0.143.0", "httpx==0.28.1", "python-dotenv==1.2.4", "psycopg[binary]>=3.3.6,<4", "clickhouse-connect>=1.11,<2", "cryptography>=46,<47"]
+
+[project.scripts]
+pipeverify = "backend.cli:main"
+pipeverify-spec = "backend.spec_cli:main"
+pipeverify-experiment = "experiments.cli:main"
+pipeverify-agents = "agents.cli:main"
+pipeverify-cycle = "agents.cycle_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["backend*", "experiments*", "agents*", "webapi*", "airflow_adapter*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

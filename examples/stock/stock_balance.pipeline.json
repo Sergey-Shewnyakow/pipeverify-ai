@@ -1,0 +1,787 @@
+{
+  "format_version": "1.0",
+  "id": "stock_balance_correct_v1",
+  "sources": [
+    {
+      "id": "products",
+      "kind": "csv",
+      "file": "products.csv",
+      "input_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_name",
+            "type": "text",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      }
+    },
+    {
+      "id": "stock_movements",
+      "kind": "csv",
+      "file": "stock_movements.csv",
+      "input_schema": {
+        "columns": [
+          {
+            "name": "movement_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "movement_type",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "quantity",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "movement_id"
+        ]
+      }
+    }
+  ],
+  "operations": [
+    {
+      "id": "read_products",
+      "inputs": [
+        "products"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_name",
+            "type": "text",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [],
+      "kind": "read"
+    },
+    {
+      "id": "read_movements",
+      "inputs": [
+        "stock_movements"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "movement_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "movement_type",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "quantity",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "movement_id"
+        ]
+      },
+      "requirement_ids": [],
+      "kind": "read"
+    },
+    {
+      "id": "receipts",
+      "inputs": [
+        "read_movements"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "movement_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "movement_type",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "quantity",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "movement_id"
+        ]
+      },
+      "requirement_ids": [
+        "movement_types"
+      ],
+      "kind": "filter",
+      "column": "movement_type",
+      "equals": "receipt"
+    },
+    {
+      "id": "shipments",
+      "inputs": [
+        "read_movements"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "movement_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "movement_type",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "quantity",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "movement_id"
+        ]
+      },
+      "requirement_ids": [
+        "movement_types"
+      ],
+      "kind": "filter",
+      "column": "movement_type",
+      "equals": "shipment"
+    },
+    {
+      "id": "receipt_totals",
+      "inputs": [
+        "receipts"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "received_quantity",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "kind": "aggregate",
+      "by": [
+        "product_id"
+      ],
+      "aggregates": [
+        {
+          "function": "sum",
+          "column": "quantity",
+          "alias": "received_quantity"
+        }
+      ]
+    },
+    {
+      "id": "shipment_totals",
+      "inputs": [
+        "shipments"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "shipped_quantity",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "kind": "aggregate",
+      "by": [
+        "product_id"
+      ],
+      "aggregates": [
+        {
+          "function": "sum",
+          "column": "quantity",
+          "alias": "shipped_quantity"
+        }
+      ]
+    },
+    {
+      "id": "products_with_receipts",
+      "inputs": [
+        "read_products",
+        "receipt_totals"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_name",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "received_quantity",
+            "type": "integer",
+            "nullable": true
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [
+        "product_grain"
+      ],
+      "kind": "join",
+      "how": "left",
+      "left_on": "product_id",
+      "right_on": "product_id"
+    },
+    {
+      "id": "products_with_movements",
+      "inputs": [
+        "products_with_receipts",
+        "shipment_totals"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_name",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "received_quantity",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "shipped_quantity",
+            "type": "integer",
+            "nullable": true
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [
+        "product_grain"
+      ],
+      "kind": "join",
+      "how": "left",
+      "left_on": "product_id",
+      "right_on": "product_id"
+    },
+    {
+      "id": "calculate_balance",
+      "inputs": [
+        "products_with_movements"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_name",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "received_quantity",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "shipped_quantity",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "balance",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "kind": "calculate",
+      "name": "balance",
+      "multiply": null,
+      "subtract": [
+        "received_quantity",
+        "shipped_quantity"
+      ],
+      "null_as_zero": true
+    },
+    {
+      "id": "stock_result",
+      "inputs": [
+        "calculate_balance"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product_name",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "balance",
+            "type": "integer",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "product_id"
+        ]
+      },
+      "requirement_ids": [
+        "product_grain"
+      ],
+      "kind": "select",
+      "columns": [
+        "product_id",
+        "product_name",
+        "balance"
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "upstream": "products",
+      "downstream": "read_products",
+      "position": 0
+    },
+    {
+      "upstream": "stock_movements",
+      "downstream": "read_movements",
+      "position": 0
+    },
+    {
+      "upstream": "read_movements",
+      "downstream": "receipts",
+      "position": 0
+    },
+    {
+      "upstream": "read_movements",
+      "downstream": "shipments",
+      "position": 0
+    },
+    {
+      "upstream": "receipts",
+      "downstream": "receipt_totals",
+      "position": 0
+    },
+    {
+      "upstream": "shipments",
+      "downstream": "shipment_totals",
+      "position": 0
+    },
+    {
+      "upstream": "read_products",
+      "downstream": "products_with_receipts",
+      "position": 0
+    },
+    {
+      "upstream": "receipt_totals",
+      "downstream": "products_with_receipts",
+      "position": 1
+    },
+    {
+      "upstream": "products_with_receipts",
+      "downstream": "products_with_movements",
+      "position": 0
+    },
+    {
+      "upstream": "shipment_totals",
+      "downstream": "products_with_movements",
+      "position": 1
+    },
+    {
+      "upstream": "products_with_movements",
+      "downstream": "calculate_balance",
+      "position": 0
+    },
+    {
+      "upstream": "calculate_balance",
+      "downstream": "stock_result",
+      "position": 0
+    }
+  ],
+  "target": {
+    "id": "stock_output",
+    "operation_id": "stock_result",
+    "output_schema": {
+      "columns": [
+        {
+          "name": "product_id",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "product_name",
+          "type": "text",
+          "nullable": false
+        },
+        {
+          "name": "balance",
+          "type": "integer",
+          "nullable": false
+        }
+      ],
+      "grain": [
+        "product_id"
+      ]
+    }
+  },
+  "requirements": [
+    {
+      "id": "movement_types",
+      "text": "Only receipt and shipment are valid movement types"
+    },
+    {
+      "id": "stock_formula",
+      "text": "Balance is receipt quantity minus shipment quantity"
+    },
+    {
+      "id": "product_grain",
+      "text": "Return one balance for every product, including products without movements"
+    }
+  ],
+  "contracts": [
+    {
+      "id": "product_key_unique",
+      "target": "products",
+      "related_nodes": [
+        "products"
+      ],
+      "requirement_ids": [
+        "product_grain"
+      ],
+      "provenance": {
+        "origin": "dataset",
+        "evidence": "Stock CSV metadata declares product_id and movement_id as unique identifiers",
+        "status": "confirmed",
+        "confirmed_by": "dataset"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "local",
+      "rule": "unique",
+      "column": "product_id",
+      "values": [],
+      "min_rows": null,
+      "max_rows": null
+    },
+    {
+      "id": "movement_key_unique",
+      "target": "stock_movements",
+      "related_nodes": [
+        "stock_movements"
+      ],
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "provenance": {
+        "origin": "dataset",
+        "evidence": "Stock CSV metadata declares product_id and movement_id as unique identifiers",
+        "status": "confirmed",
+        "confirmed_by": "dataset"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "local",
+      "rule": "unique",
+      "column": "movement_id",
+      "values": [],
+      "min_rows": null,
+      "max_rows": null
+    },
+    {
+      "id": "movement_type_allowed",
+      "target": "stock_movements",
+      "related_nodes": [
+        "stock_movements"
+      ],
+      "requirement_ids": [
+        "movement_types"
+      ],
+      "provenance": {
+        "origin": "user",
+        "evidence": "Stock requirement: receipt increases and shipment decreases balance per product",
+        "status": "confirmed",
+        "confirmed_by": "user"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "local",
+      "rule": "allowed_values",
+      "column": "movement_type",
+      "values": [
+        "receipt",
+        "shipment"
+      ],
+      "min_rows": null,
+      "max_rows": null
+    },
+    {
+      "id": "movement_quantity_present",
+      "target": "stock_movements",
+      "related_nodes": [
+        "stock_movements"
+      ],
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "provenance": {
+        "origin": "user",
+        "evidence": "Stock requirement: receipt increases and shipment decreases balance per product",
+        "status": "confirmed",
+        "confirmed_by": "user"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "local",
+      "rule": "non_null",
+      "column": "quantity",
+      "values": [],
+      "min_rows": null,
+      "max_rows": null
+    },
+    {
+      "id": "stock_balance",
+      "target": "stock_result",
+      "related_nodes": [
+        "products",
+        "stock_movements",
+        "stock_result"
+      ],
+      "requirement_ids": [
+        "stock_formula",
+        "product_grain"
+      ],
+      "provenance": {
+        "origin": "user",
+        "evidence": "Stock requirement: receipt increases and shipment decreases balance per product",
+        "status": "confirmed",
+        "confirmed_by": "user"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "cross_stage",
+      "rule": "stock_balance",
+      "relation": {
+        "products_source": "products",
+        "movements_source": "stock_movements",
+        "product_key": "product_id",
+        "movement_key": "movement_id",
+        "type_column": "movement_type",
+        "receipt_value": "receipt",
+        "shipment_value": "shipment",
+        "quantity_column": "quantity",
+        "receipt_total_column": "received_quantity",
+        "shipment_total_column": "shipped_quantity",
+        "result_product_column": "product_id",
+        "result_balance_column": "balance",
+        "probe_quantity": 7
+      }
+    },
+    {
+      "id": "receipt_increase",
+      "target": "stock_result",
+      "related_nodes": [
+        "products",
+        "stock_movements",
+        "stock_result"
+      ],
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "provenance": {
+        "origin": "user",
+        "evidence": "Stock requirement: receipt increases and shipment decreases balance per product",
+        "status": "confirmed",
+        "confirmed_by": "user"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "metamorphic",
+      "rule": "receipt_increase",
+      "relation": {
+        "products_source": "products",
+        "movements_source": "stock_movements",
+        "product_key": "product_id",
+        "movement_key": "movement_id",
+        "type_column": "movement_type",
+        "receipt_value": "receipt",
+        "shipment_value": "shipment",
+        "quantity_column": "quantity",
+        "receipt_total_column": "received_quantity",
+        "shipment_total_column": "shipped_quantity",
+        "result_product_column": "product_id",
+        "result_balance_column": "balance",
+        "probe_quantity": 7
+      }
+    },
+    {
+      "id": "shipment_decrease",
+      "target": "stock_result",
+      "related_nodes": [
+        "products",
+        "stock_movements",
+        "stock_result"
+      ],
+      "requirement_ids": [
+        "stock_formula"
+      ],
+      "provenance": {
+        "origin": "user",
+        "evidence": "Stock requirement: receipt increases and shipment decreases balance per product",
+        "status": "confirmed",
+        "confirmed_by": "user"
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "metamorphic",
+      "rule": "shipment_decrease",
+      "relation": {
+        "products_source": "products",
+        "movements_source": "stock_movements",
+        "product_key": "product_id",
+        "movement_key": "movement_id",
+        "type_column": "movement_type",
+        "receipt_value": "receipt",
+        "shipment_value": "shipment",
+        "quantity_column": "quantity",
+        "receipt_total_column": "received_quantity",
+        "shipment_total_column": "shipped_quantity",
+        "result_product_column": "product_id",
+        "result_balance_column": "balance",
+        "probe_quantity": 7
+      }
+    }
+  ]
+}

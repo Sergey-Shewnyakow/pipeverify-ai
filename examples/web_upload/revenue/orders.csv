@@ -1,0 +1,5 @@
+order_id,customer_id,status
+201,1,paid
+202,2,cancelled
+203,2,paid
+204,1,paid

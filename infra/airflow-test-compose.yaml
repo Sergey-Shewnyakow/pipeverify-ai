@@ -1,0 +1,31 @@
+include:
+  - path: ./db-compose.yaml
+
+services:
+  airflow-test:
+    build:
+      context: ..
+      dockerfile: infra/airflow/Dockerfile
+    command: airflow standalone
+    environment:
+      AIRFLOW_HOME: /opt/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+      PIPEVERIFY_AIRFLOW_ARTIFACT_DIR: /opt/airflow/pipeverify-artifacts
+      PIPEVERIFY_AIRFLOW_ARTIFACT_RETENTION_HOURS: ${PIPEVERIFY_AIRFLOW_ARTIFACT_RETENTION_HOURS:-24}
+      PIPEVERIFY_AIRFLOW_TEST_POSTGRES_HOST: postgres
+      PIPEVERIFY_AIRFLOW_TEST_POSTGRES_PORT: "5432"
+      PIPEVERIFY_AIRFLOW_TEST_CLICKHOUSE_HOST: clickhouse
+      PIPEVERIFY_AIRFLOW_TEST_CLICKHOUSE_PORT: "8123"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ../local_data/airflow/test_dags:/opt/airflow/dags
+      - ../local_data/airflow/artifacts:/opt/airflow/pipeverify-artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped

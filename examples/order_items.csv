@@ -1,0 +1,5 @@
+order_id,product,quantity,unit_price
+101,phone,1,50000
+101,case,2,1000
+102,headphones,1,5000
+103,keyboard,1,3000

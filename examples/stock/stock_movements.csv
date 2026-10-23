@@ -1,0 +1,8 @@
+movement_id,product_id,movement_type,quantity
+1,1,receipt,20
+2,1,receipt,5
+3,1,shipment,7
+4,2,receipt,10
+5,2,shipment,3
+6,2,shipment,2
+7,3,receipt,8
