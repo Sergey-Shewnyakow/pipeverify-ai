@@ -35,13 +35,19 @@ class VerificationAgent:
         eligible = []
         for check in report.checks:
             contract = contracts.get(check.contract_id or "")
-            if check.status == "violation" and contract and contract.provenance.confirmed:
+            actionable = contract and check.id in {
+                f"{contract.id}:{suffix}" for suffix in
+                ("paid_filter", "join_keys", "group_keys", "sign", "categories")
+            }
+            if (check.status == "violation" and contract and
+                    contract.provenance.confirmed and actionable):
                 eligible.append(check)
         if not eligible:
             raise RepairRejected("no violation is linked to a confirmed cross-stage contract")
         # Do not disclose result rows, SQL execution output, or observed customer data to a provider.
         violations = [{
             "id": check.id, "status": check.status,
+            "detail": check.detail[:200],
             "contract_id": check.contract_id, "task_ids": check.task_ids,
             "requirement_ids": check.requirement_ids,
         } for check in eligible]
@@ -59,7 +65,11 @@ class VerificationAgent:
             agent="verifier",
             system_prompt=("You are a diagnostic assistant. Return only JSON matching this schema. "
                            "Propose only an operation-level patch justified by a confirmed contract. "
-                           "If diagnosis is ambiguous, ask for clarification. Do not claim success. "
+                           "The diagnostic detail states where an operation is missing; a "
+                           "filter after a join does not satisfy a required filter before it. "
+                           "Use based_on_check_id exactly as listed in violations, not a parent "
+                           "contract id. If diagnosis is ambiguous, ask for clarification. "
+                           "Do not claim success. "
                            "Schema: " + schema),
             user_payload=payload,
         ))

@@ -27,16 +27,17 @@ export default function Builder() {
   const [providerMode, setProviderMode] = useState<'mock' | 'real'>('mock')
   const [repairLimit, setRepairLimit] = useState(3)
   const [selectedNode, setSelectedNode] = useState<string | null>(workspace.searchParams.get('node'))
-  const restoredClarificationRun = useRef<string | null>(null)
+  const restoredRun = useRef<string | null>(null)
   useEffect(() => { if (capabilities.data?.demo_text) setTask(previous => previous || capabilities.data!.demo_text) }, [capabilities.data])
   useEffect(() => {
     const currentRun = workspace.run.data
-    if (currentRun?.status === 'needs_clarification' &&
-        restoredClarificationRun.current !== currentRun.id) {
-      restoredClarificationRun.current = currentRun.id
-      if (task === capabilities.data?.demo_text) setTask(currentRun.task_text)
+    if (currentRun && restoredRun.current !== currentRun.id) {
+      restoredRun.current = currentRun.id
+      setTask(currentRun.task_text)
+      setProviderMode(currentRun.mode === 'llm' ? 'real' : 'mock')
+      setRepairLimit(currentRun.max_repair_attempts)
     }
-  }, [workspace.run.data, capabilities.data, task])
+  }, [workspace.run.data])
   useEffect(() => { if (sources.data?.length && !selectedSources.length) setSelectedSources(sources.data.map(source => source.id)) }, [sources.data, selectedSources.length])
   useEffect(() => {
     if (selectedSources.includes('products') && selectedSources.includes('stock_movements')
@@ -103,6 +104,8 @@ export default function Builder() {
           : last.event === 'failed' ? 'failed' : 'done'
       return <div className={`agent-step agent-step-${state}`} key={agent.id}><span className="agent-step-number">{agent.number}</span><span>{agent.label}</span>{state === 'done' ? <Check size={15} /> : state === 'running' ? <span className="step-pulse" /> : null}{index < agentNames.length - 1 && <ChevronRight size={16} className="agent-step-arrow" />}</div>
     })}</div></section>}
+    {run?.mode === 'llm' && run.demo_fault === 'misplaced_paid_filter' &&
+      <div className="inline-warning">Учебный повтор: исходная спецификация построена реальной моделью в ранее подтверждённом запуске. Фильтр оплаченных заказов находится после JOIN. Ошибка воспроизведена детерминированной проверкой; нажмите «Автоматически исправить», чтобы вызвать локальный Verification Agent. Исходный запуск сохранён отдельно.</div>}
 
     {run?.status === 'awaiting_confirmation' && run.requirements && <section className="confirm-card"><div className="confirm-heading"><div className="confirm-icon"><CircleAlert size={22} /></div><div><h2>Подтвердите требования</h2><p>Проектировщик начнёт работу только после вашего подтверждения.</p></div></div><div className="requirement-list">{run.requirements.requirements.map(item => <div className="requirement-row" key={item.id}><span className="requirement-check"><Check size={14} /></span><div><strong>{item.text}</strong><small>Основание: «{item.evidence}»</small></div></div>)}</div><div className="confirm-actions"><span>Проверьте смысл извлечённых правил перед продолжением.</span><button className="button button-primary" onClick={() => confirm.mutate()} disabled={confirm.isPending}>{confirm.isPending ? 'Продолжаем…' : 'Подтвердить и построить DAG'} <ArrowRight size={16} /></button></div>{confirm.isError && <div className="inline-error" role="alert">{confirm.error.message}</div>}</section>}
 

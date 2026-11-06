@@ -83,6 +83,23 @@ def test_staged_upload_verify_repair_export_and_reload(
         assert client.post(f"/api/runs/{run_id}/repair").status_code == 202
         done = wait_status(client, run_id, {"completed", "failed", "repair_refused"})
         assert done["status"] == "completed", done
+        activity_response = client.get(f"/api/runs/{run_id}/activity")
+        assert activity_response.status_code == 200
+        activity = activity_response.json()
+        assert activity and all(item["occurred_at"] for item in activity)
+        assert {item["agent"] for item in activity} >= {
+            "analyst", "architect", "developer", "verifier", "orchestrator"}
+        assert any(item["event"] == "model_call_started" for item in activity)
+        assert any(item["event"] == "model_call_completed" for item in activity)
+        assert all("password" not in item and "prompt" not in item and "response" not in item
+                   for item in activity)
+        trace_dir = tmp_path / "agent_traces" / run_id
+        assert {path.name for path in trace_dir.glob("*.md")} >= {
+            "analyst.md", "architect.md", "developer.md", "verifier.md",
+        }
+        assert "Сырой ответ модели" in (trace_dir / "analyst.md").read_text(encoding="utf-8")
+        assert "скомпилированный SQL" in (trace_dir / "developer.md").read_text(encoding="utf-8")
+        assert "предложения и итог ремонта" in (trace_dir / "verifier.md").read_text(encoding="utf-8")
         assert done["verification_state"] == "verified"
         assert client.get(f"/api/runs/{run_id}/result").json()["rows"] == expected
         detail = client.get(f"/api/runs/{run_id}/detail").json()
@@ -96,6 +113,7 @@ def test_staged_upload_verify_repair_export_and_reload(
     with TestClient(create_app(tmp_path)) as reopened:
         assert reopened.get(f"/api/runs/{run_id}").json()["status"] == "completed"
         assert reopened.get(f"/api/runs/{run_id}/result").json()["rows"] == expected
+        assert reopened.get(f"/api/runs/{run_id}/activity").json() == activity
 
 
 def test_clarification_continues_same_run(tmp_path: Path, monkeypatch) -> None:

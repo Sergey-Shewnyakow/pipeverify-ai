@@ -11,13 +11,13 @@ from pydantic import ValidationError
 
 from backend.demo import demo_pipeline
 from backend.stock_demo import stock_pipeline
-from backend.models import CrossStageContract, PipelineSpec, Source
+from backend.models import CrossStageContract, Derive, PipelineSpec, Source
 from backend.verification_engine import VerificationEngine
 
 from .developer import PipelineDeveloper
 from .models import (
     AgentError, AgentMetric, AgentRun, Counterexample, CycleAttempt, OrchestrationResult,
-    PipelineVersion, TraceEvent,
+    PipelineVersion, ProviderCall, TraceEvent,
 )
 from .provider import LLMProvider, ProviderConfig, ProviderError
 from .roles import PipelineArchitect
@@ -30,11 +30,16 @@ class PipelineOrchestrator:
                  provider: LLMProvider | None = None, *, max_repair_attempts: int = 3,
                  verification_engine: VerificationEngine | None = None,
                  developer: PipelineDeveloper | None = None,
-                 contract_enricher: Callable[[PipelineSpec], PipelineSpec] | None = None):
+                 contract_enricher: Callable[[PipelineSpec], PipelineSpec] | None = None,
+                 on_call_started: Callable[[str, str], None] | None = None,
+                 on_call_finished: Callable[[ProviderCall], None] | None = None):
         if not 0 <= max_repair_attempts <= 3:
             raise ValueError("max_repair_attempts must be between zero and three")
         self.max_repair_attempts = max_repair_attempts
-        self.workflow = AgentWorkflow(config=config, provider=provider)
+        self.workflow = AgentWorkflow(
+            config=config, provider=provider,
+            on_call_started=on_call_started, on_call_finished=on_call_finished,
+        )
         self.developer = developer or PipelineDeveloper(self.workflow.measured)
         self.verifier = VerificationAgent(self.workflow.measured)
         self.engine = verification_engine or VerificationEngine()
@@ -119,7 +124,8 @@ class PipelineOrchestrator:
             before = len(self.workflow.measured.stats.calls)
             start = time.perf_counter()
             try:
-                compiled = self.developer.compile(version.specification)
+                compiled = self.developer.compile(version.specification,
+                                                  assess_with_model=version.version == 0)
             except (ProviderError, ValidationError) as error:
                 code = error.code if isinstance(error, ProviderError) else "invalid_developer_response"
                 issue = AgentError(agent="developer", code=code,
@@ -294,7 +300,51 @@ def _attach_trusted_oracle(specification: PipelineSpec) -> PipelineSpec:
             return PipelineSpec.model_validate(document)
         except ValidationError:
             return specification
-    return specification
+    # This exact rule set was confirmed by the user before design. Bind the
+    # curated domain oracle to model-chosen stage/column names; never infer a
+    # new business rule from an unconfirmed model response.
+    revenue_fixture = demo_pipeline()
+    confirmed_text = {
+        "Рассчитать сумму выручки по каждому клиенту только по оплаченным заказам",
+        "Оплаченный заказ имеет status = 'paid'",
+        "Стоимость позиции равна quantity * unit_price",
+        "Связать orders и order_items по orders.order_id = order_items.order_id",
+    }
+    texts = {item.text.strip().rstrip(".") for item in specification.requirements}
+    if specification.sources != revenue_fixture.sources or texts != confirmed_text:
+        return specification
+    calculations = [item for item in specification.operations
+                    if isinstance(item, Derive)
+                    and item.multiply == ("quantity", "unit_price")]
+    numeric = [item.name for item in specification.target.output_schema.columns
+               if item.type in {"integer", "decimal"} and item.name != "customer_id"]
+    if len(calculations) != 1 or len(numeric) != 1:
+        return specification
+    relation = next(item.relation for item in revenue_fixture.contracts
+                    if isinstance(item, CrossStageContract) and item.id == "paid_revenue")
+    relation = relation.model_copy(update={"line_amount_column": calculations[0].name,
+                                    "result_revenue_column": numeric[0]})
+    all_requirements = [item.id for item in specification.requirements]
+    paid_requirement = next(item.id for item in specification.requirements
+                            if "status = 'paid'" in item.text)
+    related_nodes = [item.id for item in specification.sources] + [
+        item.id for item in specification.operations]
+    contracts = [item.model_copy(update={
+        "target": specification.result,
+        "related_nodes": related_nodes,
+        "relation": relation,
+        "requirement_ids": (all_requirements if item.id == "paid_revenue"
+                            else [paid_requirement]),
+        "provenance": item.provenance.model_copy(update={
+            "evidence": " ".join(item.text for item in specification.requirements),
+        }),
+    }) for item in revenue_fixture.contracts if isinstance(item, CrossStageContract)]
+    document = specification.model_dump(mode="python")
+    document["contracts"] = contracts
+    try:
+        return PipelineSpec.model_validate(document)
+    except ValidationError:
+        return specification
 
 
 def _failure_kind(errors: list[AgentError]):

@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal, Protocol
+from typing import Callable, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
@@ -26,6 +26,7 @@ class ProviderConfig(BaseModel):
     model: str = Field(min_length=1)
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_output_tokens: int = Field(default=12000, gt=0)
+    json_mode: bool = False
     token_parameter: Literal["max_completion_tokens", "max_tokens"] = "max_completion_tokens"
     timeout_seconds: float = Field(default=30.0, gt=0)
     endpoint: str | None = None
@@ -75,6 +76,7 @@ class ProviderConfig(BaseModel):
             provider=provider, model=model,
             temperature=float(raw_temp) if raw_temp not in (None, "") else None,
             max_output_tokens=int(setting("LLM_MAX_OUTPUT_TOKENS", "12000")),
+            json_mode=(setting("LLM_JSON_MODE", "false") or "false").lower() in {"1", "true", "yes"},
             token_parameter=setting("LLM_TOKEN_PARAMETER", "max_completion_tokens"),
             timeout_seconds=float(setting("LLM_TIMEOUT_SECONDS", "30")),
             endpoint=setting("LLM_ENDPOINT",
@@ -183,6 +185,8 @@ class OpenAICompatibleProvider:
             ],
             config.token_parameter: config.max_output_tokens,
         }
+        if config.json_mode:
+            payload["response_format"] = {"type": "json_object"}
         if config.temperature is not None:
             payload["temperature"] = config.temperature
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -410,11 +414,23 @@ class DemoMockProvider:
 
 
 class MeteredProvider:
-    def __init__(self, provider: LLMProvider, config: ProviderConfig):
+    def __init__(self, provider: LLMProvider, config: ProviderConfig, *,
+                 on_call_started: Callable[[str, str], None] | None = None,
+                 on_call_finished: Callable[[ProviderCall], None] | None = None):
         self.provider = provider
         self.config = config
         self.stats = ProviderStats()
         self.started = time.perf_counter()
+        self.on_call_started = on_call_started
+        self.on_call_finished = on_call_finished
+
+    def _record_call(self, call: ProviderCall) -> None:
+        self.stats.calls.append(call)
+        if self.on_call_finished is not None:
+            try:
+                self.on_call_finished(call)
+            except Exception:
+                _logger.exception("agent activity callback failed")
 
     def complete(self, request: CompletionRequest) -> CompletionResponse:
         prompt_bytes = len(request.system_prompt.encode("utf-8")) + len(
@@ -442,6 +458,11 @@ class MeteredProvider:
                 raise ProviderError("cost_limit", "model cost budget cannot cover the next request")
         start = time.perf_counter()
         self.stats.requests += 1
+        if self.on_call_started is not None:
+            try:
+                self.on_call_started(request.agent, self.config.model)
+            except Exception:
+                _logger.exception("agent activity callback failed")
         try:
             remaining = self.config.max_elapsed_seconds - (start - self.started)
             bounded = self.config.model_copy(update={
@@ -451,7 +472,7 @@ class MeteredProvider:
             self.stats.errors += 1
             duration = (time.perf_counter() - start) * 1000
             self.stats.duration_ms += duration
-            self.stats.calls.append(ProviderCall(
+            self._record_call(ProviderCall(
                 agent=request.agent, model=self.config.model, duration_ms=duration,
                 error_code=error.code,
             ))
@@ -462,7 +483,7 @@ class MeteredProvider:
             self.stats.errors += 1
             duration = (time.perf_counter() - start) * 1000
             self.stats.duration_ms += duration
-            self.stats.calls.append(ProviderCall(
+            self._record_call(ProviderCall(
                 agent=request.agent, model=self.config.model, duration_ms=duration,
                 error_code="unexpected_provider_error",
             ))
@@ -483,7 +504,7 @@ class MeteredProvider:
             cost = Decimal("0")
         if self.config.max_cost_usd is not None and cost is None:
             self.stats.errors += 1
-            self.stats.calls.append(ProviderCall(
+            self._record_call(ProviderCall(
                 agent=request.agent, model=response.model, duration_ms=duration,
                 prompt_tokens=response.prompt_tokens,
                 completion_tokens=response.completion_tokens,
@@ -492,7 +513,7 @@ class MeteredProvider:
             raise ProviderError("usage_unavailable", "model did not report token usage")
         if cost is not None:
             self.stats.cost_usd = (self.stats.cost_usd or Decimal("0")) + cost
-        self.stats.calls.append(ProviderCall(
+        self._record_call(ProviderCall(
             agent=request.agent, model=response.model, duration_ms=duration,
             prompt_tokens=response.prompt_tokens, completion_tokens=response.completion_tokens,
             cost_usd=cost,

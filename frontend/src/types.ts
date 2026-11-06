@@ -81,7 +81,13 @@ export interface StockDemo {
   mode: 'deterministic_fixture'; scenario: 'stock_ledger';
   specification: PipelineSpec; report: VerificationReport
 }
-export interface TraceEvent { sequence: number; agent: string; event: string; detail: string }
+export interface TraceEvent { sequence: number; agent: string; event: string; detail: string; occurred_at?: string }
+export interface AgentActivityEvent {
+  id: number; run_id: string; agent: string; event: string; detail: string;
+  model: string | null; duration_ms: number | null;
+  input_tokens: number | null; output_tokens: number | null;
+  cost_usd: string | null; error_code: string | null; occurred_at: string
+}
 export interface AgentMetric {
   agent: string; duration_ms: number; requests: number; errors: number;
   input_tokens: number; output_tokens: number; cost_usd: string | null

@@ -74,6 +74,20 @@ describe('рабочий интерфейс', () => {
     }
   })
 
+  it('показывает сохранённые вызовы модели и метрики агента без содержимого запроса', async () => {
+    respond('/api/runs/r1/activity', [{
+      id: 1, run_id: 'r1', agent: 'analyst', event: 'model_call_completed',
+      detail: 'Model response received', model: 'local-model', duration_ms: 1234,
+      input_tokens: 40, output_tokens: 12, cost_usd: null, error_code: null,
+      occurred_at: '2026-11-06T10:00:00Z',
+    }])
+    open('/projects/p1/agents?run=r1')
+    expect(await screen.findByText(/Модель: local-model/)).toBeInTheDocument()
+    expect(screen.getByText(/вход: 40/)).toBeInTheDocument()
+    expect(screen.getByText(/выход: 12/)).toBeInTheDocument()
+    expect(screen.queryByText(/секретный запрос/)).not.toBeInTheDocument()
+  })
+
   it('создаёт проект и открывает его источники', async () => {
     open('/projects')
     await userEvent.click(await screen.findByRole('button', { name: 'Создать проект' }))

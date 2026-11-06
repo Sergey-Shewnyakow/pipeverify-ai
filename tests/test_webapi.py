@@ -43,7 +43,7 @@ def _wait(client: TestClient, run_id: str, desired: set[str], timeout: float = 1
 
 
 def test_project_demo_sources_and_full_browser_run(tmp_path, monkeypatch):
-    monkeypatch.setenv("PIPEVERIFY_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
     with TestClient(create_app(tmp_path)) as client:
         assert client.get("/api/health").json() == {"status": "ok"}
         capability = client.get("/api/capabilities").json()
@@ -91,7 +91,7 @@ def test_project_demo_sources_and_full_browser_run(tmp_path, monkeypatch):
 
 
 def test_upload_preview_validation_and_mock_availability(tmp_path, monkeypatch):
-    monkeypatch.setenv("PIPEVERIFY_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
     with TestClient(create_app(tmp_path)) as client:
         project_id = client.post("/api/projects", json={"name": "CSV project"}).json()["id"]
         sample = b"item_id,amount,note\n1,12.50,ok\n2,,hold\n"
@@ -117,7 +117,7 @@ def test_upload_preview_validation_and_mock_availability(tmp_path, monkeypatch):
 
 
 def test_uploaded_demo_schema_uses_real_rows_and_is_not_labelled_fixture(tmp_path, monkeypatch):
-    monkeypatch.setenv("PIPEVERIFY_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
     with TestClient(create_app(tmp_path)) as client:
         project_id = client.post("/api/projects", json={"name": "Own rows"}).json()["id"]
         for source in demo_pipeline().sources:
@@ -138,7 +138,7 @@ def test_uploaded_demo_schema_uses_real_rows_and_is_not_labelled_fixture(tmp_pat
 
 
 def test_uploaded_csv_result_is_not_prefilled_demo_value(tmp_path, monkeypatch):
-    monkeypatch.setenv("PIPEVERIFY_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
     with TestClient(create_app(tmp_path)) as client:
         project_id = client.post("/api/projects", json={"name": "Changed prices"}).json()["id"]
         for source in demo_pipeline().sources:

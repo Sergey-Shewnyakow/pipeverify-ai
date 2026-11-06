@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -103,6 +104,7 @@ class TraceEvent(StrictAgentModel):
     agent: Literal["analyst", "architect", "developer", "verifier", "orchestrator", "workflow"]
     event: str
     detail: str
+    occurred_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class ProviderCall(StrictAgentModel):

@@ -21,6 +21,16 @@ def real_config(**updates):
     return ProviderConfig(provider="openai", model="test-model", api_key="test-key", **updates)
 
 
+def _compact_architecture(pipeline: dict, decisions: list[dict]) -> dict:
+    return {
+        "operations": [{key: value for key, value in operation.items()
+                        if key != "output_schema"}
+                       for operation in pipeline["operations"]],
+        "target_operation_id": pipeline["target"]["operation_id"],
+        "decisions": decisions,
+    }
+
+
 def test_official_sdk_request_and_usage_without_network():
     captured = {}
 
@@ -100,9 +110,9 @@ def _scenario_response(fixture, *, text, evidence):
         for item in requirements], "clarifications": []}
     pipeline = fixture.model_dump(mode="json")
     pipeline["contracts"] = []
-    architecture = {"pipeline": pipeline, "decisions": [
+    architecture = _compact_architecture(pipeline, [
         {"decision": "Compile the confirmed pipeline", "rationale": "Explicit user rules",
-         "requirement_ids": [item.id for item in requirements]}]}
+         "requirement_ids": [item.id for item in requirements]}])
     provider = ScriptedMockProvider({
         "analyst": [json.dumps(analyst, ensure_ascii=False)],
         "architect": [json.dumps(architecture, ensure_ascii=False)],
@@ -185,9 +195,9 @@ def test_new_supported_condition_builds_spec_without_claiming_unverified_success
         {"id": "customer_total", "text": "Sum revenue by customer",
          "evidence": "по customer_id"},
     ], "clarifications": []}
-    architecture = {"pipeline": document, "decisions": [
+    architecture = _compact_architecture(document, [
         {"decision": "Filter cancelled orders", "rationale": "Confirmed inclusion rule",
-         "requirement_ids": ["cancelled_only"]}]}
+         "requirement_ids": ["cancelled_only"]}])
     provider = ScriptedMockProvider({
         "analyst": [json.dumps(analyst, ensure_ascii=False)],
         "architect": [json.dumps(architecture, ensure_ascii=False)],

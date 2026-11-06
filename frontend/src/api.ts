@@ -1,4 +1,4 @@
-import type { AirflowExport, Capabilities, DashboardData, DatabaseConnection, DatabaseRevenueResult, DatabaseTablePreview, OrchestrationResult, PipelineSpec, Project, RunSummary, SourceItem, SourcePreview, StockDemo, VerificationReport } from './types'
+import type { AgentActivityEvent, AirflowExport, Capabilities, DashboardData, DatabaseConnection, DatabaseRevenueResult, DatabaseTablePreview, OrchestrationResult, PipelineSpec, Project, RunSummary, SourceItem, SourcePreview, StockDemo, VerificationReport } from './types'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); this.name = 'ApiError' }
@@ -80,6 +80,7 @@ export const api = {
   repairRun: (runId: string) => request<RunSummary>(`/runs/${runId}/repair`, { method: 'POST' }),
   cancelRun: (runId: string) => request<RunSummary>(`/runs/${runId}/cancel`, { method: 'POST' }),
   run: (runId: string) => request<RunSummary>(`/runs/${runId}`),
+  activity: (runId: string) => request<AgentActivityEvent[]>(`/runs/${runId}/activity`),
   detail: (runId: string) => request<OrchestrationResult>(`/runs/${runId}/detail`),
   spec: (runId: string) => request<PipelineSpec>(`/runs/${runId}/spec`),
   report: (runId: string) => request<VerificationReport>(`/runs/${runId}/report`),

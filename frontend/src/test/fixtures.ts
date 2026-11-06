@@ -117,6 +117,7 @@ export function apiFixture(path: string) {
   if (path === '/api/projects/p1/sources/orders/preview') return { source: sources[0], columns: orders.columns, rows: [{ order_id: 101, customer_id: 1, status: 'paid' }], total_rows: 3 }
   if (path === '/api/projects/p1/runs') return [run]
   if (path === '/api/runs/r1') return run
+  if (path === '/api/runs/r1/activity') return []
   if (path === '/api/runs/r1/detail') return detail
   if (path === '/api/runs/r1/spec') return spec
   if (path === '/api/runs/r1/report') return report

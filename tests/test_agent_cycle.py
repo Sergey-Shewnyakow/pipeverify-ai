@@ -5,13 +5,43 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agents.orchestrator import PipelineOrchestrator
+from agents.orchestrator import PipelineOrchestrator, _attach_trusted_oracle
+from agents.repair_cycle import BoundedRepairCycle
+from agents.models import ConfirmedRequirements, ExtractedRequirement, RequirementsSpec
 from agents.provider import (
     CompletionRequest, CompletionResponse, DemoMockProvider, MeteredProvider,
     ProviderConfig, ProviderError, ScriptedMockProvider,
 )
 from backend.demo import demo_pipeline
-from backend.models import Join
+from backend.models import Join, PipelineSpec
+
+
+def test_confirmed_revenue_wording_binds_only_the_curated_oracle() -> None:
+    document = demo_pipeline().model_dump(mode="python")
+    aliases = {"paid_only": "paid_order_status_condition",
+               "line_price": "item_price_calculation",
+               "customer_total": "calculate_revenue_per_customer"}
+    document["requirements"] = [
+        {"id": "calculate_revenue_per_customer",
+         "text": "Рассчитать сумму выручки по каждому клиенту только по оплаченным заказам."},
+        {"id": "paid_order_status_condition",
+         "text": "Оплаченный заказ имеет status = 'paid'."},
+        {"id": "item_price_calculation",
+         "text": "Стоимость позиции равна quantity * unit_price."},
+        {"id": "join_orders_order_items",
+         "text": "Связать orders и order_items по orders.order_id = order_items.order_id."},
+    ]
+    for operation in document["operations"]:
+        operation["requirement_ids"] = [aliases[item]
+                                         for item in operation["requirement_ids"]]
+    document["contracts"] = []
+    spec = PipelineSpec.model_validate(document)
+    attached = _attach_trusted_oracle(spec)
+    assert {item.id for item in attached.contracts} == {
+        "paid_revenue", "cancelled_order_invariance"}
+    assert all(item.provenance.confirmed for item in attached.contracts)
+    document["requirements"][0]["text"] = "Unconfirmed different rule"
+    assert _attach_trusted_oracle(PipelineSpec.model_validate(document)).contracts == []
 
 
 def config() -> ProviderConfig:
@@ -99,6 +129,36 @@ def test_full_cycle_repairs_missing_paid_filter_and_persists_each_version():
     assert result.versions[0].specification.contracts == repaired.contracts
     assert result.attempts[1].developer.sql
     assert result.attempts[1].report.result == [{"customer_id": 1, "revenue": 55000}]
+
+
+def test_existing_compiled_run_calls_only_verifier_model_on_repair() -> None:
+    spec = demo_pipeline(include_paid_filter=False)
+    text = " ".join(item.text for item in spec.requirements)
+    confirmed = ConfirmedRequirements(specification=RequirementsSpec(
+        request_id="diagnostic_replay", original_text=text, sources=spec.sources,
+        requirements=[ExtractedRequirement(id=item.id, text=item.text, evidence=item.text)
+                      for item in spec.requirements], clarifications=[],
+    ), confirmed_by="user")
+    proposal = json.dumps({
+        "based_on_check_id": "paid_revenue:paid_filter",
+        "requirement_ids": ["paid_only"],
+        "explanation": "The paid filter is missing before the join.",
+        "patch": {"kind": "insert_filter", "join_id": "joined_items",
+                  "column": "status", "equals": "paid", "requirement_id": "paid_only"},
+    })
+    real_config = ProviderConfig(
+        provider="openai_compatible", model="scripted-real",
+        endpoint="http://127.0.0.1:11434/v1/chat/completions", api_key="local-test",
+    )
+    result = BoundedRepairCycle(
+        ScriptedMockProvider({"verifier": [proposal]}), real_config,
+        max_repair_attempts=1, assess_initial_with_model=False,
+    ).run(spec, confirmed, Path("examples"))
+    assert result.status == "completed"
+    assert result.provider_stats.requests == 1
+    assert [call.agent for call in result.provider_stats.calls] == ["verifier"]
+    assert result.attempts[0].report.status == "violation"
+    assert result.attempts[-1].report.passed
 
 
 def test_full_cycle_repairs_wrong_join_key():

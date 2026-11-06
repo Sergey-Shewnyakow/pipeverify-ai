@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from backend.models import Source
+from .agent_traces import AgentTraceWriter
 from .connectors import decrypt_config, encrypt_config
 
 
@@ -23,6 +25,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "projects").mkdir(exist_ok=True)
         self.db = self.root / "pipeverify.sqlite3"
+        self._last_recovery = 0.0
         with self.connection() as con:
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS projects (
@@ -47,6 +50,15 @@ class Store:
                     FOREIGN KEY(project_id) REFERENCES projects(id)
                 );
                 CREATE INDEX IF NOT EXISTS runs_project_date ON runs(project_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS run_activity (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL, agent TEXT NOT NULL, event TEXT NOT NULL,
+                    detail TEXT NOT NULL, model TEXT, duration_ms REAL,
+                    input_tokens INTEGER, output_tokens INTEGER, cost_usd TEXT,
+                    error_code TEXT, occurred_at TEXT NOT NULL,
+                    FOREIGN KEY(run_id) REFERENCES runs(id)
+                );
+                CREATE INDEX IF NOT EXISTS run_activity_order ON run_activity(run_id, id);
                 CREATE TABLE IF NOT EXISTS data_connections (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
                     kind TEXT NOT NULL, public_json TEXT NOT NULL, encrypted_config TEXT NOT NULL,
@@ -57,9 +69,32 @@ class Store:
             columns = {row[1] for row in con.execute("PRAGMA table_info(runs)")}
             if "defer_verification" not in columns:
                 con.execute("ALTER TABLE runs ADD COLUMN defer_verification INTEGER NOT NULL DEFAULT 0")
-            con.execute("UPDATE runs SET status='failed', phase='interrupted', "
-                        "error='The API process restarted during this run', updated_at=? "
-                        "WHERE status IN ('queued', 'running', 'cancel_requested')", (_now(),))
+        self.recover_stale_runs()
+
+    def recover_stale_runs(self) -> None:
+        """Expire only jobs whose worker stopped refreshing its lease."""
+        now = datetime.now(timezone.utc)
+        running_cutoff = (now - timedelta(seconds=90)).isoformat()
+        queued_cutoff = (now - timedelta(minutes=10)).isoformat()
+        with self.connection() as con:
+            rows = con.execute("""SELECT id FROM runs WHERE
+                (status='running' AND updated_at<?) OR
+                (status IN ('queued', 'cancel_requested') AND updated_at<?)""",
+                (running_cutoff, queued_cutoff)).fetchall()
+            for row in rows:
+                con.execute("""UPDATE runs SET status='failed', phase='interrupted',
+                    error='Worker stopped before completing this run', updated_at=?
+                    WHERE id=?""", (_now(), row["id"]))
+                con.execute("""INSERT INTO run_activity
+                    (run_id, agent, event, detail, occurred_at)
+                    VALUES (?, 'orchestrator', 'operation_interrupted',
+                            'Worker heartbeat expired', ?)""", (row["id"], _now()))
+        self._last_recovery = time.monotonic()
+
+    def touch_run(self, run_id: str) -> None:
+        with self.connection() as con:
+            con.execute("UPDATE runs SET updated_at=? WHERE id=? AND status='running'",
+                        (_now(), run_id))
 
     @contextmanager
     def connection(self):
@@ -188,9 +223,40 @@ class Store:
         return item
 
     def get_run(self, run_id: str) -> dict | None:
+        if time.monotonic() - self._last_recovery > 30:
+            self.recover_stale_runs()
         with self.connection() as con:
             row = con.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             return dict(row) if row else None
+
+    def append_activity(self, run_id: str, agent: str, event: str, detail: str = "",
+                        *, model: str | None = None, duration_ms: float | None = None,
+                        input_tokens: int | None = None, output_tokens: int | None = None,
+                        cost_usd: str | None = None, error_code: str | None = None,
+                        occurred_at: str | None = None) -> dict:
+        item = {
+            "run_id": run_id, "agent": agent, "event": event,
+            "detail": detail[:500], "model": model, "duration_ms": duration_ms,
+            "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "cost_usd": cost_usd, "error_code": error_code,
+            "occurred_at": occurred_at or _now(),
+        }
+        with self.connection() as con:
+            cursor = con.execute("""INSERT INTO run_activity
+                (run_id, agent, event, detail, model, duration_ms, input_tokens,
+                 output_tokens, cost_usd, error_code, occurred_at)
+                VALUES (:run_id, :agent, :event, :detail, :model, :duration_ms,
+                        :input_tokens, :output_tokens, :cost_usd, :error_code,
+                        :occurred_at)""", item)
+            item["id"] = cursor.lastrowid
+        AgentTraceWriter(self.root, run_id).event(item)
+        return item
+
+    def list_activity(self, run_id: str) -> list[dict]:
+        with self.connection() as con:
+            rows = con.execute("SELECT * FROM run_activity WHERE run_id=? ORDER BY id",
+                               (run_id,)).fetchall()
+            return [dict(row) for row in rows]
 
     def list_runs(self, project_id: str | None = None, limit: int = 30) -> list[dict]:
         with self.connection() as con:

@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from threading import Event, Thread
 from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
@@ -23,7 +24,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
-from agents.models import ConfirmedRequirements, Counterexample, OrchestrationResult, ProviderStats, TraceEvent
+from agents.models import ConfirmedRequirements, Counterexample, OrchestrationResult, ProviderCall, ProviderStats, TraceEvent
 from agents.orchestrator import PipelineOrchestrator
 from agents.provider import DemoMockProvider, ProviderConfig, provider_from_config
 from agents.repair_cycle import BoundedRepairCycle
@@ -36,6 +37,7 @@ from backend.verification_engine import VerificationEngine
 
 from .ingest import UploadError, inspect_csv
 from .storage import Store
+from .agent_traces import AgentTraceWriter, TracedProvider
 from .connectors import (ConnectionInput, make_connector, public_connection,
                          PostgreSQLConnector, ClickHouseConnector)
 from airflow_adapter.client import AirflowApiClient, AirflowUnavailable, sanitize_error
@@ -220,6 +222,9 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             run = store.get_run(run_id)
             if run is None:
                 return
+            trace_writer = AgentTraceWriter(store.root, run_id)
+            heartbeat_stop = Event()
+            heartbeat_thread: Thread | None = None
             try:
                 def check_cancelled() -> None:
                     current = store.get_run(run_id)
@@ -231,6 +236,14 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                     "analyze": "analyst", "clarify": "analyst", "design": "architect",
                     "verify": "verification", "repair": "verifier",
                 }[action], unless_cancelled=True)
+                def heartbeat() -> None:
+                    while not heartbeat_stop.wait(5):
+                        store.touch_run(run_id)
+
+                heartbeat_thread = Thread(target=heartbeat, name=f"pipeverify-heartbeat-{run_id}",
+                                          daemon=True)
+                heartbeat_thread.start()
+                store.append_activity(run_id, "orchestrator", "operation_started", action)
                 source_ids = json.loads(run["source_ids_json"])
                 source_items = [store.get_source(run["project_id"], source_id)
                                 for source_id in source_ids]
@@ -238,8 +251,11 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                     raise ValueError("Selected source was removed")
                 sources = _ordered_sources(source_items)
                 config = _config_for(run["mode"])
-                provider = (DemoMockProvider(demo_fault=run["demo_fault"])
-                            if config.provider == "mock" else None)
+                provider = TracedProvider(
+                    DemoMockProvider(demo_fault=run["demo_fault"])
+                    if config.provider == "mock" else provider_from_config(config),
+                    trace_writer,
+                )
                 previous = (OrchestrationResult.model_validate_json(run["result_json"])
                             if run["result_json"] else None)
                 history = json.loads(run["trace_json"])
@@ -250,12 +266,34 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                     store.update_run(run_id, phase=event.agent,
                                      trace_json=json.dumps(history, ensure_ascii=False),
                                      unless_cancelled=True)
+                    if not (event.agent in {"analyst", "architect"}
+                            and event.event == "started"):
+                        store.append_activity(run_id, event.agent, event.event, event.detail,
+                                              occurred_at=event.occurred_at.isoformat())
+
+                def model_call_started(agent: str, model: str) -> None:
+                    store.append_activity(run_id, agent, "model_call_started",
+                                          "Model request started", model=model)
+
+                def model_call_finished(call: ProviderCall) -> None:
+                    store.append_activity(
+                        run_id, call.agent,
+                        "model_call_failed" if call.error_code else "model_call_completed",
+                        "Model request failed" if call.error_code else "Model response received",
+                        model=call.model, duration_ms=call.duration_ms,
+                        input_tokens=call.prompt_tokens,
+                        output_tokens=call.completion_tokens,
+                        cost_usd=str(call.cost_usd) if call.cost_usd is not None else None,
+                        error_code=call.error_code,
+                    )
                 if action in {"analyze", "clarify", "design"}:
                     if action in {"design", "clarify"} and previous is None:
                         raise ValueError("Previous requirements are missing")
                     outcome = PipelineOrchestrator(
                         config=config, provider=provider,
                         max_repair_attempts=run["max_repair_attempts"],
+                        on_call_started=model_call_started,
+                        on_call_finished=model_call_finished,
                     ).run(
                         run_id, run["task_text"], sources, store.project_dir(run["project_id"]),
                         confirm_requirements=action == "design",
@@ -300,6 +338,9 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                     repaired = BoundedRepairCycle(
                         provider or provider_from_config(config), config,
                         max_repair_attempts=run["max_repair_attempts"],
+                        assess_initial_with_model=False,
+                        on_call_started=model_call_started,
+                        on_call_finished=model_call_finished,
                     ).run(previous.versions[-1].specification, confirmed,
                           store.project_dir(run["project_id"]), request_id=run_id)
                     trace = previous.trace + [item.model_copy(update={
@@ -317,6 +358,33 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                                  trace_json=json.dumps([item.model_dump(mode="json")
                                                         for item in outcome.trace], ensure_ascii=False),
                                  result_json=outcome.model_dump_json(), unless_cancelled=True)
+                if action in {"analyze", "clarify"} and outcome.requirements:
+                    trace_writer.artifact("analyst", "извлечённые требования", {
+                        "requirements": [item.model_dump(mode="json")
+                                         for item in outcome.requirements.requirements],
+                        "clarifications": [item.model_dump(mode="json")
+                                           for item in outcome.requirements.clarifications],
+                    })
+                if action == "design" and outcome.architecture:
+                    trace_writer.artifact("architect", "подтверждённый проект DAG", {
+                        "decisions": [item.model_dump(mode="json")
+                                      for item in outcome.architecture.decisions],
+                        "pipeline": outcome.architecture.pipeline.model_dump(mode="json"),
+                    })
+                if action in {"design", "repair"} and outcome.attempts:
+                    trace_writer.artifact("developer", "скомпилированный SQL",
+                                          outcome.attempts[-1].developer.model_dump(mode="json"))
+                if action == "repair":
+                    trace_writer.artifact("verifier", "предложения и итог ремонта", {
+                        "proposals": [item.repair.model_dump(mode="json")
+                                      for item in outcome.attempts if item.repair],
+                        "status": outcome.status,
+                        "repair_outcome": outcome.repair_outcome,
+                        "report_statuses": [item.report.status for item in outcome.attempts
+                                            if item.report],
+                    })
+                store.append_activity(run_id, "orchestrator", "operation_finished",
+                                      outcome.status)
             except _Cancelled:
                 return
             except Exception as error:
@@ -324,6 +392,12 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                     store.update_run(run_id, status="failed", phase="failed",
                                      error=f"{type(error).__name__}: {error}"[:500],
                                      unless_cancelled=True)
+                    store.append_activity(run_id, "orchestrator", "operation_failed",
+                                          type(error).__name__)
+            finally:
+                heartbeat_stop.set()
+                if heartbeat_thread is not None:
+                    heartbeat_thread.join(timeout=1)
 
         executor.submit(worker)
 
@@ -891,6 +965,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         record = store.create_run(project_id, payload.task_text, payload.source_ids,
                                   mode, payload.demo_fault, payload.max_repair_attempts,
                                   payload.defer_verification)
+        store.append_activity(record["id"], "orchestrator", "queued", "analyze")
         submit(record["id"], action="analyze")
         return _public_run(record)
 
@@ -900,6 +975,8 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         if run["status"] != "awaiting_confirmation":
             raise HTTPException(409, "Run is not awaiting requirement confirmation")
         store.update_run(run_id, status="queued", phase="architect")
+        store.append_activity(run_id, "orchestrator", "requirements_confirmed",
+                              "User confirmed extracted requirements")
         submit(run_id, action="design")
         return _public_run(run_or_404(run_id))
 
@@ -913,6 +990,8 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             raise HTTPException(422, "Mock mode needs a complete supported task statement")
         store.update_run(run_id, status="queued", phase="analyst",
                          task_text=payload.task_text.strip())
+        store.append_activity(run_id, "orchestrator", "clarification_submitted",
+                              "User supplied clarification")
         submit(run_id, action="clarify")
         return _public_run(run_or_404(run_id))
 
@@ -922,6 +1001,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         if run["status"] != "ready_for_verification":
             raise HTTPException(409, "Run is not ready for verification")
         store.update_run(run_id, status="queued", phase="verification")
+        store.append_activity(run_id, "orchestrator", "verification_requested")
         submit(run_id, action="verify")
         return _public_run(run_or_404(run_id))
 
@@ -931,6 +1011,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         if run["status"] != "verification_failed":
             raise HTTPException(409, "A detected violation is required before repair")
         store.update_run(run_id, status="queued", phase="verifier")
+        store.append_activity(run_id, "orchestrator", "repair_requested")
         submit(run_id, action="repair")
         return _public_run(run_or_404(run_id))
 
@@ -941,11 +1022,18 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             raise HTTPException(409, "Only a queued or running operation can be cancelled")
         store.update_run(run_id, status="cancelled", phase="cancelled",
                          error="Operation cancelled by user; an in-flight model call may finish in the background")
+        store.append_activity(run_id, "orchestrator", "operation_cancelled",
+                              "User cancelled the operation")
         return _public_run(run_or_404(run_id))
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str):
         return _public_run(run_or_404(run_id))
+
+    @app.get("/api/runs/{run_id}/activity")
+    def get_run_activity(run_id: str):
+        run_or_404(run_id)
+        return store.list_activity(run_id)
 
     @app.get("/api/runs/{run_id}/detail")
     def get_run_detail(run_id: str):

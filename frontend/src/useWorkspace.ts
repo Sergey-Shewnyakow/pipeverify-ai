@@ -16,6 +16,11 @@ export function useWorkspaceRun(projectId: string) {
     queryKey: ['run', runId], queryFn: () => api.run(runId!), enabled: Boolean(runId),
     refetchInterval: query => active(query.state.data?.status) ? 1200 : false,
   })
+  const activity = useQuery({
+    queryKey: ['run-activity', runId], queryFn: () => api.activity(runId!),
+    enabled: Boolean(runId),
+    refetchInterval: active(run.data?.status) ? 1200 : false,
+  })
   const detail = useQuery({
     queryKey: ['run-detail', runId, run.data?.status],
     queryFn: () => api.detail(runId!),
@@ -27,5 +32,5 @@ export function useWorkspaceRun(projectId: string) {
     next.delete('node')
     setSearchParams(next)
   }
-  return { runs, runId, run, detail, setRunId, searchParams, setSearchParams }
+  return { runs, runId, run, activity, detail, setRunId, searchParams, setSearchParams }
 }

@@ -22,7 +22,7 @@ class PipelineDeveloper:
     def __init__(self, provider: MeteredProvider | None = None):
         self.provider = provider
 
-    def compile(self, specification: PipelineSpec) -> DeveloperResult:
+    def compile(self, specification: PipelineSpec, *, assess_with_model: bool = True) -> DeveloperResult:
         try:
             checked = PipelineSpec.from_json(specification.to_json())
             sql = compile_pipeline(checked)
@@ -35,14 +35,17 @@ class PipelineDeveloper:
                                    message=str(error))],
             )
         notes = []
-        if self.provider is not None and self.provider.config.provider != "mock":
+        if (assess_with_model and self.provider is not None
+                and self.provider.config.provider != "mock"):
             response = self.provider.complete(CompletionRequest(
                 agent="developer",
                 system_prompt=(
                     "You are the Pipeline Developer. The validated IR has already been compiled "
                     "by a deterministic compiler. Assess whether implementation needs a user "
-                    "clarification. Return only JSON for DeveloperAssessment. Do not generate "
-                    "SQL, Python, contracts or a verification verdict. Schema: "
+                    "clarification. Return only JSON for DeveloperAssessment. If feasible, "
+                    "return implementation_notes=[]; execution and contracts have not been "
+                    "checked here. Do not generate SQL, Python, contracts or a verification "
+                    "verdict. Schema: "
                     + json.dumps(DeveloperAssessment.model_json_schema(), ensure_ascii=False)
                 ),
                 user_payload={"pipeline_spec": checked.model_dump(mode="json"),
@@ -53,7 +56,8 @@ class PipelineDeveloper:
                 return DeveloperResult(status="needs_clarification", pipeline_id=checked.id,
                                        clarifications=assessment.clarifications,
                                        implementation_notes=assessment.implementation_notes)
-            notes = assessment.implementation_notes
+            # Model commentary cannot become a correctness claim in the artifact.
+            notes = []
         return DeveloperResult(status="compiled", pipeline_id=checked.id,
                                sql=sql, stage_sql=stage_sql, implementation_notes=notes)
 

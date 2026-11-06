@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypedDict
+from typing import Callable, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
@@ -11,7 +11,7 @@ from backend.models import Source
 
 from .models import (
     AgentError, AgentRun, ArchitectureProposal, ConfirmedRequirements,
-    RequirementsSpec, TraceEvent,
+    ProviderCall, RequirementsSpec, TraceEvent,
 )
 from .provider import (
     LLMProvider, MeteredProvider, ProviderConfig, ProviderError, provider_from_config,
@@ -41,9 +41,14 @@ def _event(state: FlowState, agent: str, event: str, detail: str) -> list[dict]:
 
 class AgentWorkflow:
     def __init__(self, config: ProviderConfig | None = None,
-                 provider: LLMProvider | None = None, *, max_repair_attempts: int = 1):
+                 provider: LLMProvider | None = None, *, max_repair_attempts: int = 1,
+                 on_call_started: Callable[[str, str], None] | None = None,
+                 on_call_finished: Callable[[ProviderCall], None] | None = None):
         self.config = config or ProviderConfig.from_env()
-        self.measured = MeteredProvider(provider or provider_from_config(self.config), self.config)
+        self.measured = MeteredProvider(
+            provider or provider_from_config(self.config), self.config,
+            on_call_started=on_call_started, on_call_finished=on_call_finished,
+        )
         self.analyst = RequirementsAnalyst(self.measured)
         self.architect = PipelineArchitect(self.measured, max_repair_attempts)
         builder = StateGraph(FlowState)
@@ -59,6 +64,7 @@ class AgentWorkflow:
 
     def _analyze_node(self, state: FlowState) -> dict:
         trace = _event(state, "analyst", "started", "requirements extraction requested")
+        calls_before = len(self.measured.stats.calls)
         try:
             sources = [Source.model_validate(item) for item in state["sources"]]
             requirements = self.analyst.analyze(state["request_id"], state["text"], sources)
@@ -67,11 +73,20 @@ class AgentWorkflow:
         except ValidationError as error:
             issue = analyst_error(error)
         else:
+            if len(self.measured.stats.calls) - calls_before > 1:
+                trace.append(TraceEvent(sequence=len(trace) + 1, agent="analyst",
+                                        event="validation_retry",
+                                        detail="invalid structured response corrected on retry"
+                                        ).model_dump(mode="json"))
             status = "needs_clarification" if requirements.clarifications else "awaiting_confirmation"
             trace.append(TraceEvent(sequence=len(trace) + 1, agent="analyst", event="completed",
                                     detail=status).model_dump(mode="json"))
             return {"requirements": requirements.model_dump(mode="json"),
                     "status": status, "trace": trace, "errors": []}
+        if len(self.measured.stats.calls) - calls_before > 1:
+            trace.append(TraceEvent(sequence=len(trace) + 1, agent="analyst",
+                                    event="validation_retry", detail="invalid structured response persisted"
+                                    ).model_dump(mode="json"))
         trace.append(TraceEvent(sequence=len(trace) + 1, agent="analyst", event="failed",
                                 detail=issue.code).model_dump(mode="json"))
         return {"status": "failed", "errors": [issue.model_dump(mode="json")], "trace": trace}

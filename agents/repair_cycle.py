@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from decimal import Decimal
 from pathlib import Path
+from typing import Callable
 
 from pydantic import ValidationError
 
@@ -14,7 +15,7 @@ from backend.verification_engine import VerificationEngine
 from .developer import PipelineDeveloper
 from .models import (
     AgentError, AgentMetric, ConfirmedRequirements, Counterexample, CycleAttempt,
-    DeveloperResult, OrchestrationResult, PipelineVersion, TraceEvent,
+    DeveloperResult, OrchestrationResult, PipelineVersion, ProviderCall, TraceEvent,
 )
 from .provider import LLMProvider, MeteredProvider, ProviderConfig, ProviderError
 from .verifier import RepairRejected, VerificationAgent
@@ -25,11 +26,18 @@ class BoundedRepairCycle:
 
     def __init__(self, provider: LLMProvider, config: ProviderConfig,
                  *, max_repair_attempts: int = 3,
-                 engine: VerificationEngine | None = None):
+                 assess_initial_with_model: bool = True,
+                 engine: VerificationEngine | None = None,
+                 on_call_started: Callable[[str, str], None] | None = None,
+                 on_call_finished: Callable[[ProviderCall], None] | None = None):
         if not 0 <= max_repair_attempts <= 3:
             raise ValueError("repair cycle permits zero to three automatic repairs")
         self.max_repair_attempts = max_repair_attempts
-        self.measured = MeteredProvider(provider, config)
+        self.assess_initial_with_model = assess_initial_with_model
+        self.measured = MeteredProvider(
+            provider, config, on_call_started=on_call_started,
+            on_call_finished=on_call_finished,
+        )
         self.developer = PipelineDeveloper(self.measured)
         self.verifier = VerificationAgent(self.measured)
         self.engine = engine or VerificationEngine()
@@ -79,7 +87,10 @@ class BoundedRepairCycle:
             start = time.perf_counter()
             call_start = len(self.measured.stats.calls)
             try:
-                compiled = self.developer.compile(current.specification)
+                compiled = self.developer.compile(
+                    current.specification,
+                    assess_with_model=current.version == 0 and self.assess_initial_with_model,
+                )
             except (ProviderError, ValidationError) as error:
                 code = error.code if isinstance(error, ProviderError) else "invalid_developer_response"
                 compiled = DeveloperResult(status="failed", pipeline_id=current.specification.id,
