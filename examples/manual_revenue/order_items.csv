@@ -1,0 +1,10 @@
+order_id,product,quantity,unit_price
+101,Keyboard,2,1500.00
+101,Mouse,1,800.00
+102,Monitor,1,12000.00
+103,Cable,3,250.50
+103,Adapter,2,499.90
+104,Laptop,1,90000.00
+105,Phone,2,30000.00
+106,Headphones,2,1250.00
+106,MousePad,1,350.00

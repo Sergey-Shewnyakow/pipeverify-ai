@@ -1,3 +1,4 @@
+import type { ClarificationReply, ContractDecision, LlmCall } from './types'
 import type { AgentActivityEvent, AirflowExport, Capabilities, DashboardData, DatabaseConnection, DatabaseRevenueResult, DatabaseTablePreview, OrchestrationResult, PipelineSpec, Project, RunSummary, SourceItem, SourcePreview, StockDemo, VerificationReport } from './types'
 
 export class ApiError extends Error {
@@ -20,6 +21,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 const jsonBody = (value: unknown) => ({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) })
+
+function runCommand(runId: string, command: string, version?: number, body?: unknown) {
+  const headers: Record<string, string> = {}
+  if (version !== undefined) headers['X-Run-Version'] = String(version)
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  return request<RunSummary>(`/runs/${runId}/${command}`, { method: 'POST', headers, body: JSON.stringify(body) })
+}
 
 export const api = {
   health: () => request<{ status: string }>('/health'),
@@ -74,13 +82,15 @@ export const api = {
   startRun: (projectId: string, task_text: string, source_ids: string[], demo_fault: string | null,
     max_repair_attempts: number, provider_mode: 'mock' | 'real' = 'mock', defer_verification = true) =>
     request<RunSummary>(`/projects/${projectId}/runs`, { method: 'POST', ...jsonBody({ task_text, source_ids, demo_fault, max_repair_attempts, provider_mode, defer_verification }) }),
-  confirmRun: (runId: string) => request<RunSummary>(`/runs/${runId}/confirm`, { method: 'POST' }),
-  clarifyRun: (runId: string, task_text: string) => request<RunSummary>(`/runs/${runId}/clarify`, { method: 'POST', ...jsonBody({ task_text }) }),
-  verifyRun: (runId: string) => request<RunSummary>(`/runs/${runId}/verify`, { method: 'POST' }),
-  repairRun: (runId: string) => request<RunSummary>(`/runs/${runId}/repair`, { method: 'POST' }),
-  cancelRun: (runId: string) => request<RunSummary>(`/runs/${runId}/cancel`, { method: 'POST' }),
+  confirmRun: (id: string, decision: ContractDecision, version?: number) => runCommand(id, 'confirm', version, decision),
+  clarifyRun: (id: string, reply: ClarificationReply, version?: number) => runCommand(id, 'clarify', version, reply),
+  verifyRun: (id: string, version?: number) => runCommand(id, 'verify', version),
+  repairRun: (id: string, version?: number) => runCommand(id, 'repair', version),
+  cancelRun: (id: string, version?: number) => runCommand(id, 'cancel', version),
+  resumeRun: (id: string, version?: number) => runCommand(id, 'resume', version),
   run: (runId: string) => request<RunSummary>(`/runs/${runId}`),
   activity: (runId: string) => request<AgentActivityEvent[]>(`/runs/${runId}/activity`),
+  llmCalls: (runId: string) => request<LlmCall[]>(`/runs/${runId}/llm-calls`),
   detail: (runId: string) => request<OrchestrationResult>(`/runs/${runId}/detail`),
   spec: (runId: string) => request<PipelineSpec>(`/runs/${runId}/spec`),
   report: (runId: string) => request<VerificationReport>(`/runs/${runId}/report`),

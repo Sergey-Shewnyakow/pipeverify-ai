@@ -5,6 +5,8 @@ from __future__ import annotations
 from .models import (
     Cast,
     Column,
+    Compare,
+    CustomerMetricRelation,
     CrossStageContract,
     Dependency,
     Derive,
@@ -20,11 +22,20 @@ from .models import (
 )
 
 
-def _column(schema: Schema, name: str, context: str) -> Column:
+class SpecValidationError(ValueError):
+    """A semantic IR error with a node and field for agent diagnostics."""
+
+    def __init__(self, message: str, *, node_id: str | None = None, field: str = ""):
+        super().__init__(message)
+        self.node_id = node_id
+        self.field = field
+
+
+def _column(schema: Schema, name: str, context: str, field: str = "") -> Column:
     try:
         return schema.by_name()[name]
     except KeyError as error:
-        raise ValueError(f"{context}: unknown column {name}") from error
+        raise SpecValidationError(f"{context}: unknown column {name}", node_id=context, field=field) from error
 
 
 def topological_operations(spec: PipelineSpec) -> list:
@@ -35,7 +46,7 @@ def topological_operations(spec: PipelineSpec) -> list:
 
     def visit(op_id: str) -> None:
         if state.get(op_id) == 1:
-            raise ValueError(f"cycle detected at {op_id}")
+            raise SpecValidationError(f"cycle detected at {op_id}", node_id=op_id, field="inputs")
         if state.get(op_id) == 2:
             return
         state[op_id] = 1
@@ -74,12 +85,19 @@ def _infer(operation, inputs: list[Schema]) -> Schema:
         columns = [field.model_copy(update={"nullable": False})
                    if field.name == operation.column else field for field in source.columns]
         return Schema(columns=columns, grain=source.grain)
+    if isinstance(operation, Compare):
+        field = _column(source, operation.column, context)
+        if field.type not in {"integer", "decimal"}:
+            raise ValueError(f"{context}: comparison requires a numeric column")
+        columns = [column.model_copy(update={"nullable": False})
+                   if column.name == operation.column else column for column in source.columns]
+        return Schema(columns=columns, grain=source.grain)
     if isinstance(operation, Join):
         right = inputs[1]
-        left_key = _column(source, operation.left_on, context)
-        right_key = _column(right, operation.right_on, context)
+        left_key = _column(source, operation.left_on, context, "left_on")
+        right_key = _column(right, operation.right_on, context, "right_on")
         if left_key.type != right_key.type:
-            raise ValueError(f"{context}: join key type mismatch")
+            raise SpecValidationError(f"{context}: join key type mismatch", node_id=context, field="right_on")
         left_columns = [column.model_copy(update={"nullable": False})
                         if operation.how == "inner" and column.name == operation.left_on
                         else column for column in source.columns]
@@ -148,7 +166,7 @@ def recompute_operation_schemas(spec: PipelineSpec) -> list:
     """Infer schemas after an allowlisted IR edit; final validation remains mandatory."""
     schemas = {source.id: source.input_schema for source in spec.sources}
     updated = {}
-    for operation in topological_operations(spec):
+    for operation in validate_operation_graph(spec):
         inferred = _infer(operation, [schemas[node_id] for node_id in operation.inputs])
         updated[operation.id] = operation.model_copy(update={"output_schema": inferred})
         schemas[operation.id] = inferred
@@ -191,6 +209,37 @@ def _validate_contract(contract, spec: PipelineSpec, schemas: dict[str, Schema],
     if not isinstance(contract, CrossStageContract) or contract.target != spec.result:
         raise ValueError(f"{contract.id}: cross-stage target must be pipeline target")
     relation = contract.relation
+    if isinstance(relation, CustomerMetricRelation):
+        required_sources = {relation.orders_source}
+        if relation.metric != "order_count":
+            required_sources.add(relation.items_source)
+        if not required_sources <= source_ids or not required_sources <= set(contract.related_nodes):
+            raise ValueError(f"{contract.id}: metric sources missing")
+        orders = schemas[relation.orders_source]
+        result = schemas[contract.target]
+        expected = [(orders, relation.order_key, "integer"),
+                    (orders, relation.customer_column, "integer"),
+                    (orders, relation.status_column, "text"),
+                    (result, relation.result_customer_column, "integer"),
+                    (result, relation.result_revenue_column,
+                     "integer" if relation.metric == "order_count" else "decimal")]
+        if relation.metric != "order_count":
+            items = schemas[relation.items_source]
+            expected += [(items, relation.order_key, "integer"),
+                         (items, relation.quantity_column, "integer"),
+                         (items, relation.unit_price_column, "decimal")]
+        for schema, name, data_type in expected:
+            field = _column(schema, name, contract.id)
+            if field.type != data_type or field.nullable:
+                raise ValueError(f"{contract.id}: metric binding {name} needs non-null {data_type}")
+        if (orders.grain != [relation.order_key]
+                or result.grain != [relation.result_customer_column]
+                or relation.paid_status == relation.cancelled_status):
+            raise ValueError(f"{contract.id}: invalid metric grain or statuses")
+        if (len(result.columns) != 2 or relation.result_customer_column == relation.result_revenue_column
+                or set(result.by_name()) != {relation.result_customer_column, relation.result_revenue_column}):
+            raise ValueError(f"{contract.id}: metric result needs exactly customer and value")
+        return
     if isinstance(relation, StockRelation):
         if {relation.products_source, relation.movements_source, contract.target} - set(contract.related_nodes):
             raise ValueError(f"{contract.id}: relation nodes missing from related_nodes")
@@ -259,7 +308,8 @@ def _validate_contract(contract, spec: PipelineSpec, schemas: dict[str, Schema],
             raise ValueError(f"{contract.id}: probe requires exact source columns")
 
 
-def validate_pipeline_spec(spec: PipelineSpec) -> None:
+def validate_operation_graph(spec: PipelineSpec) -> list:
+    """Validate identifiers and graph inputs before inferring any operation schema."""
     sources = {source.id: source for source in spec.sources}
     operations = {operation.id: operation for operation in spec.operations}
     requirements = {requirement.id for requirement in spec.requirements}
@@ -268,18 +318,18 @@ def validate_pipeline_spec(spec: PipelineSpec) -> None:
            [requirement.id for requirement in spec.requirements] +
            [contract.id for contract in spec.contracts] + [spec.target.id])
     if len(ids) != len(set(ids)):
-        raise ValueError("duplicate ID in specification")
+        raise SpecValidationError("duplicate ID in specification", field="id")
     if spec.target.operation_id not in operations:
-        raise ValueError("target operation does not exist")
+        raise SpecValidationError("target operation does not exist", field="target_operation_id")
     for operation in spec.operations:
         arity = 2 if isinstance(operation, Join) else 1
         if len(operation.inputs) != arity:
-            raise ValueError(f"{operation.id}: expected {arity} inputs")
+            raise SpecValidationError(f"{operation.id}: expected {arity} inputs", node_id=operation.id, field="inputs")
         if any(requirement not in requirements for requirement in operation.requirement_ids):
-            raise ValueError(f"{operation.id}: unknown requirement")
+            raise SpecValidationError(f"{operation.id}: unknown requirement", node_id=operation.id, field="requirement_ids")
         allowed = sources if isinstance(operation, Read) else operations
         if any(node_id not in allowed for node_id in operation.inputs):
-            raise ValueError(f"{operation.id}: unknown or invalid input task")
+            raise SpecValidationError(f"{operation.id}: unknown or invalid input task", node_id=operation.id, field="inputs")
     expected = [Dependency(upstream=upstream, downstream=operation.id, position=position)
                 for operation in spec.operations
                 for position, upstream in enumerate(operation.inputs)]
@@ -290,7 +340,14 @@ def validate_pipeline_spec(spec: PipelineSpec) -> None:
             raise ValueError("dependencies do not match operation inputs")
     else:
         spec.dependencies = expected
-    ordered = topological_operations(spec)
+    return topological_operations(spec)
+
+
+def validate_pipeline_spec(spec: PipelineSpec) -> None:
+    ordered = validate_operation_graph(spec)
+    sources = {source.id: source for source in spec.sources}
+    operations = {operation.id: operation for operation in spec.operations}
+    requirements = {requirement.id for requirement in spec.requirements}
     schemas = {source.id: source.input_schema for source in spec.sources}
     for operation in ordered:
         inferred = _infer(operation, [schemas[node_id] for node_id in operation.inputs])

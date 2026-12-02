@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from backend.models import PipelineSpec, Requirement, Source
+from backend.models import CustomerMetricRelation, PipelineSpec, Requirement, ResultThreshold, RevenueRelation, Source, StockRelation
 from backend.verification import VerificationReport
 
 
@@ -28,9 +28,28 @@ class Clarification(StrictAgentModel):
     reason: str = Field(min_length=1)
 
 
+BusinessRuleId = Literal["paid_only", "line_value", "customer_total", "order_join",
+                         "movement_categories", "stock_balance", "all_products",
+                         "customer_order_count", "customer_average_order", "metric_threshold"]
+
+
+class RuleInterpretation(StrictAgentModel):
+    requirement_id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    rule_ids: list[BusinessRuleId] = Field(min_length=1, max_length=10)
+    unresolved: list[str] = Field(default_factory=list)
+    threshold: ResultThreshold | None = None
+
+    @model_validator(mode="after")
+    def threshold_parameters(self):
+        if ("metric_threshold" in self.rule_ids) != (self.threshold is not None):
+            raise ValueError("metric_threshold requires exactly one typed threshold")
+        return self
+
+
 class RequirementsDraft(StrictAgentModel):
     requirements: list[ExtractedRequirement]
     clarifications: list[Clarification]
+    interpretations: list[RuleInterpretation] = Field(default_factory=list)
 
 
 class RequirementsSpec(StrictAgentModel):
@@ -54,6 +73,29 @@ class RequirementsSpec(StrictAgentModel):
         if len(source_ids) != len(set(source_ids)):
             raise ValueError("duplicate source ID")
         return self
+
+
+class ReviewRule(StrictAgentModel):
+    kind: Literal["filter", "join", "formula", "group"]
+    expression: str
+    requirement_ids: list[str]
+
+
+class ContractDecision(StrictAgentModel):
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    accept: bool = Field(strict=True)
+
+
+class ContractReview(StrictAgentModel):
+    revision: str
+    oracle: Literal["paid_revenue", "stock_balance", "customer_metric"] | None
+    parameters: CustomerMetricRelation | RevenueRelation | StockRelation | None
+    rules: list[ReviewRule]
+    applicability: str
+    gaps: list[str]
+    decision: ContractDecision | None = None
+    decided_at: datetime | None = None
+    binding_error: str | None = None
 
 
 class ConfirmedRequirements(StrictAgentModel):
@@ -118,6 +160,7 @@ class ProviderCall(StrictAgentModel):
 
 
 class ProviderStats(StrictAgentModel):
+    active_seconds: float = Field(default=0, ge=0)
     requests: int = 0
     errors: int = 0
     duration_ms: float = 0
@@ -174,9 +217,51 @@ class SetFilterValueRepair(StrictAgentModel):
     requirement_id: str
 
 
+class SetMultiplyRepair(StrictAgentModel):
+    kind: Literal["set_multiply"]
+    calculation_id: str
+    columns: tuple[str, str]
+    requirement_id: str
+
+
+class SetAggregateRepair(StrictAgentModel):
+    kind: Literal["set_aggregate"]
+    group_id: str
+    function: Literal["sum", "count", "avg"]
+    column: str
+    requirement_id: str
+
+
+class SetResultThresholdRepair(StrictAgentModel):
+    kind: Literal["set_result_threshold"]
+    comparison_id: str
+    threshold: ResultThreshold
+    requirement_id: str
+
+
+class InsertResultThresholdRepair(StrictAgentModel):
+    kind: Literal["insert_result_threshold"]
+    requirement_id: str
+
+
+class RemoveResultThresholdRepair(StrictAgentModel):
+    kind: Literal["remove_result_threshold"]
+    comparison_id: str
+    requirement_id: str
+
+
+class SetOrderGrainRepair(StrictAgentModel):
+    kind: Literal["set_order_grain"]
+    group_id: str
+    requirement_id: str
+    column: str | None = None
+
+
 RepairPatch = Annotated[
     InsertFilterRepair | SetJoinKeyRepair | SetGroupKeyRepair |
-    SetSubtractOrderRepair | SetFilterValueRepair,
+    SetSubtractOrderRepair | SetFilterValueRepair | SetMultiplyRepair |
+    SetAggregateRepair | SetResultThresholdRepair | InsertResultThresholdRepair | RemoveResultThresholdRepair |
+    SetOrderGrainRepair,
     Field(discriminator="kind"),
 ]
 
@@ -245,7 +330,14 @@ class Counterexample(StrictAgentModel):
     observed: Any = None
 
 
+class ReportEvidence(StrictAgentModel):
+    fingerprint: str | None = None
+    report: VerificationReport
+
+
 class CycleAttempt(StrictAgentModel):
+    fingerprint: str | None = None
+    earlier_reports: list[ReportEvidence] = Field(default_factory=list)
     attempt: int = Field(ge=0)
     version: int = Field(ge=0)
     developer: DeveloperResult
@@ -257,7 +349,34 @@ class CycleAttempt(StrictAgentModel):
     status: Literal["compiled", "passed", "violation", "incomplete", "failed", "repair_refused"]
 
 
+class RunPause(StrictAgentModel):
+    id: str
+    role: Literal["analyst", "architect", "developer", "verifier", "orchestrator"]
+    return_stage: Literal["analysis", "design", "compile", "verify", "repair"]
+    requirements_revision: str
+    specification_version: int | None
+    expected_answer: Literal["revised_task", "question_answers", "contract_decision", "verify", "repair"]
+    questions: list[Clarification] = Field(min_length=1)
+
+
+class ClarificationReply(StrictAgentModel):
+    pause_id: str
+    answers: dict[str, Annotated[str, Field(min_length=1, max_length=2000)]] = Field(default_factory=dict)
+    revised_task: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
+class ClarificationExchange(StrictAgentModel):
+    pause: RunPause
+    reply: ClarificationReply
+
+
 class OrchestrationResult(StrictAgentModel):
+    remaining_repairs: int | None = None
+    pause: RunPause | None = None
+    exchanges: list[ClarificationExchange] = Field(default_factory=list)
+    prior_branches: list[OrchestrationResult] = Field(default_factory=list)
+    confirmed_by: Literal["user", "benchmark_curator"] | None = None
+    contract_review: ContractReview | None = None
     status: Literal[
         "needs_clarification", "awaiting_confirmation", "ready_for_verification",
         "verification_failed", "completed", "repair_refused",

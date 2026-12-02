@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .models import Cast, Column, Derive, Filter, Group, Join, Pipeline, Read, Schema, Select
+from .models import Cast, Column, Compare, Derive, Filter, Group, Join, Pipeline, Read, Schema, Select
 from .spec_validation import topological_operations
 
 
@@ -37,6 +37,19 @@ def _same(actual: list[Column], declared: Schema, op_id: str) -> None:
         raise CompilationError(f"output schema mismatch at {op_id}")
 
 
+def _decimal_average(column: str) -> str:
+    # DuckDB AVG(DECIMAL) returns DOUBLE. Divide the exact scaled coefficient
+    # as HUGEINT instead, round half away from zero, then restore scale 10.
+    # Every fragment is fixed compiler syntax; column has passed ident().
+    total = (f"CAST(REPLACE(CAST(CAST(SUM({column}) AS DECIMAL(38,10)) "
+             "AS VARCHAR), '.', '') AS HUGEINT)")
+    count = f"NULLIF(COUNT({column}), 0)"
+    rounded = (f"({total} // {count} + CASE WHEN ABS({total} % {count}) * 2 >= {count} "
+               f"THEN SIGN({total}) ELSE 0 END)")
+    return (f"CAST(CAST({rounded} AS DECIMAL(38,0)) * "
+            "CAST('0.0000000001' AS DECIMAL(11,10)) AS DECIMAL(38,10))")
+
+
 def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
     pipeline = Pipeline.model_validate(pipeline.model_dump())
     schemas = {source.id: source.input_schema for source in pipeline.sources}
@@ -61,6 +74,10 @@ def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
                         if field.name == op.column else field for field in inputs[0].columns]
             _same(filtered, op.output_schema, op.id)
             body = f"SELECT * FROM {table} WHERE {ident(op.column)} = {literal(op.equals)}"
+        elif isinstance(op, Compare):
+            operator = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[op.operator]
+            body = (f"SELECT * FROM {table} WHERE {ident(op.column)} {operator} "
+                    f"CAST('{format(op.value, 'f')}' AS DECIMAL(38,10))")
         elif isinstance(op, Join):
             left, right = inputs
             left_key = _require(left, op.left_on)
@@ -129,7 +146,7 @@ def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
                         raise CompilationError("numeric aggregate requires numeric column")
                     expression = f"{agg.function.upper()}({ident(source.name)})"
                     if agg.function == "avg":
-                        expression = f"CAST({expression} AS DECIMAL(38,10))"
+                        expression = _decimal_average(ident(source.name))
                     result_type = "decimal" if agg.function == "avg" else source.type
                     nullable = source.nullable
                 output.append(Column(name=agg.alias, type=result_type, nullable=nullable))

@@ -36,3 +36,25 @@ def test_heartbeat_keeps_run_active(tmp_path) -> None:
     store.touch_run(run["id"])
     Store(tmp_path).recover_stale_runs()
     assert store.get_run(run["id"])["status"] == "running"
+
+
+def test_old_worker_cannot_publish_or_heartbeat_in_new_generation(tmp_path):
+    original = Store(tmp_path)
+    project = original.create_project("Fence test")
+    run = original.create_run(project["id"], "example", ["orders"], "llm", None, 3)
+    assert original.worker_update(run["id"], 0, expected="queued", status="running")
+    original.interrupt_owned()
+    replacement = Store(tmp_path)
+    interrupted = replacement.get_run(run["id"])
+    revision = replacement.claim(interrupted, "resume", "analyst", expected=interrupted["run_version"])
+    assert replacement.worker_update(run["id"], revision, expected="queued", status="running")
+    timestamp = replacement.get_run(run["id"])["updated_at"]
+    original.touch_run(run["id"], 0)
+    assert not original.worker_update(run["id"], 0, finish=True, status="completed", result_json="{}")
+    current = replacement.get_run(run["id"])
+    assert current["updated_at"] == timestamp and current["status"] == "running" and current["result_json"] is None
+    assert not any(event["event"] == "operation_finished" for event in replacement.list_activity(run["id"]))
+    assert replacement.worker_update(run["id"], revision, finish=True, status="completed", owner=None)
+    assert replacement.get_run(run["id"])["status"] == "completed"
+    finished = [event for event in replacement.list_activity(run["id"]) if event["event"] == "operation_finished"]
+    assert len(finished) == 1 and finished[0]["detail"] == "completed"

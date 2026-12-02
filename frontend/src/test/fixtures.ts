@@ -118,6 +118,7 @@ export function apiFixture(path: string) {
   if (path === '/api/projects/p1/runs') return [run]
   if (path === '/api/runs/r1') return run
   if (path === '/api/runs/r1/activity') return []
+  if (path === '/api/runs/r1/llm-calls') return []
   if (path === '/api/runs/r1/detail') return detail
   if (path === '/api/runs/r1/spec') return spec
   if (path === '/api/runs/r1/report') return report

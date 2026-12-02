@@ -79,6 +79,10 @@ def test_stock_fault_is_localized_by_confirmed_contract(
     assert fault in STOCK_FAULTS
     report = run_pipeline(stock_pipeline(fault), DATA)
     assert report.status == "violation", report.model_dump()
+    if fault == "wrong_sign":
+        coverage = contract(report, "verification_coverage").observed
+        assert coverage["stock_formula"]["status"] == "violation"
+        assert coverage["movement_types"]["status"] == coverage["product_grain"]["status"] == "passed"
     assert contract(report, "stock_balance").status == "violation"
     assert contract(report, diagnostic).status == "violation"
     assert contract(report, diagnostic).task_ids

@@ -78,9 +78,10 @@ def test_uploaded_guide_data_verify_and_repair(
             assert response.status_code == 202, response.text
             run_id = response.json()["id"]
             assert _wait(client, run_id, {"awaiting_confirmation", "failed"})["status"] == "awaiting_confirmation"
-            assert client.post(f"/api/runs/{run_id}/confirm").status_code == 202
+            revision = client.get(f"/api/runs/{run_id}").json()["contract_review"]["revision"]
+            assert client.post(f"/api/runs/{run_id}/confirm", headers={"X-Run-Version": str(client.get(f"/api/runs/{run_id}").json()["run_version"])}, json={"revision": revision, "accept": True}).status_code == 202
             assert _wait(client, run_id, {"ready_for_verification", "failed"})["status"] == "ready_for_verification"
-            assert client.post(f"/api/runs/{run_id}/verify").status_code == 202
+            assert client.post(f"/api/runs/{run_id}/verify", headers={"X-Run-Version": str(client.get(f"/api/runs/{run_id}").json()["run_version"])}).status_code == 202
             state = _wait(client, run_id, {"completed", "verification_failed", "failed"})
             if injected_fault is None:
                 assert state["status"] == "completed", state
@@ -91,7 +92,7 @@ def test_uploaded_guide_data_verify_and_repair(
             report = client.get(f"/api/runs/{run_id}/report").json()
             assert any(check["contract_id"] == contract and check["status"] == "violation"
                        for check in report["checks"])
-            assert client.post(f"/api/runs/{run_id}/repair").status_code == 202
+            assert client.post(f"/api/runs/{run_id}/repair", headers={"X-Run-Version": str(client.get(f"/api/runs/{run_id}").json()["run_version"])}).status_code == 202
             repaired = _wait(client, run_id, {"completed", "failed", "repair_refused"})
             assert repaired["status"] == "completed", repaired
             assert client.get(f"/api/runs/{run_id}/result").json()["rows"] == expected

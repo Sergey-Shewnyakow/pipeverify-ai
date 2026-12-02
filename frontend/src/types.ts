@@ -1,7 +1,21 @@
 export type CheckStatus = 'passed' | 'violation' | 'not_applicable' | 'not_executed' | 'infrastructure_error'
+
+export interface LlmCall {
+  id: string; agent: string; provider: string | null; model: string | null;
+  started_at: string; finished_at: string | null;
+  status: 'pending' | 'completed' | 'failed' | 'interrupted';
+  system_prompt: string; user_payload: unknown; response: string | null;
+  error_code: string | null; duration_ms: number | null;
+  input_tokens: number | null; output_tokens: number | null; legacy: boolean;
+}
 export type RunStatus = 'queued' | 'running' | 'awaiting_confirmation' | 'needs_clarification' |
   'ready_for_verification' | 'verification_failed' | 'completed' | 'repair_refused' |
   'repair_limit_exceeded' | 'verification_incomplete' | 'cancelled' | 'failed'
+
+export interface AgentError {
+  agent: string; code: string; message: string
+  details?: { location: string; message: string; type: string }[]
+}
 
 export interface ColumnSpec { name: string; type: 'integer' | 'decimal' | 'text' | 'date' | 'datetime'; nullable: boolean }
 export interface DataSchema { columns: ColumnSpec[]; grain: string[] }
@@ -49,6 +63,15 @@ export interface AirflowExport {
 export interface Project { id: string; name: string; created_at: string; source_count?: number; run_count?: number }
 export interface Requirement { id: string; text: string; evidence: string }
 export interface Clarification { id: string; question: string; reason: string }
+export interface RunPause {
+  id: string; role: 'analyst' | 'architect' | 'developer' | 'verifier' | 'orchestrator';
+  questions: Clarification[]; return_stage: 'analysis' | 'design' | 'compile' | 'verify' | 'repair';
+  requirements_revision: string; specification_version: number | null;
+  expected_answer: 'revised_task' | 'question_answers' | 'contract_decision' | 'verify' | 'repair'
+}
+export interface ClarificationReply {
+  pause_id: string; answers?: Record<string, string>; revised_task?: string
+}
 export interface RequirementsSpec {
   request_id: string; original_text: string; sources: DataSource[];
   requirements: Requirement[]; clarifications: Clarification[]
@@ -100,23 +123,42 @@ export interface CycleAttempt {
   violated_contract_ids: string[];
   counterexamples: { check_id: string; contract_id: string | null; task_ids: string[];
     message: string; expected: unknown; observed: unknown }[];
-  errors: { agent: string; code: string; message: string }[]
+  errors: AgentError[]
 }
 export interface OrchestrationResult {
+  prior_branches?: OrchestrationResult[]
   status: RunStatus; requirements: RequirementsSpec | null;
   repair_outcome?: 'success' | 'partial' | 'unrepairable' | 'needs_clarification' | null;
   failure_kind?: 'model_error' | 'response_error' | 'pipeline_error' | null;
   architecture: { pipeline: PipelineSpec; decisions: { decision: string; rationale: string; requirement_ids: string[] }[] } | null;
   versions: { version: number; reason: string; specification: PipelineSpec }[];
   attempts: CycleAttempt[]; trace: TraceEvent[]; metrics: AgentMetric[];
-  errors: { agent: string; code: string; message: string }[]
+  errors: AgentError[]
+}
+export interface ContractDecision {
+  revision: string
+  accept: boolean
+}
+export interface ContractReview {
+  revision: string
+  applicability: string
+  rules: { kind: 'filter' | 'join' | 'formula' | 'group'; expression: string; requirement_ids: string[] }[]
+  gaps: string[]
+  decision: ContractDecision | null
+  binding_error: string | null
 }
 export interface RunSummary {
+  run_version?: number
+  can_resume?: boolean
+  remaining_budget?: { repairs: number; requests: number | null; tokens: number | null; seconds: number | null; cost_usd: string | null }
+
+  pause?: RunPause | null
+  contract_review?: ContractReview | null
   id: string; project_id: string; project_name: string | null; task_text: string;
   source_ids: string[]; mode: 'demo_fixture' | 'mock_uploaded' | 'llm'; demo_fault: string | null;
   status: RunStatus; phase: string; trace: TraceEvent[]; requirements: RequirementsSpec | null;
   verification_state?: 'verified' | 'check_failed' | 'inconclusive' | 'not_tested';
-  errors: { agent: string; code: string; message: string }[];
+  errors: AgentError[];
   failure_kind?: 'model_error' | 'response_error' | 'pipeline_error' | null;
   attempt_count: number; version_count: number; check_count: number; violation_count: number;
   error: string | null; created_at: string; updated_at: string; max_repair_attempts: number;

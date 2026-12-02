@@ -22,7 +22,8 @@ class PipelineDeveloper:
     def __init__(self, provider: MeteredProvider | None = None):
         self.provider = provider
 
-    def compile(self, specification: PipelineSpec, *, assess_with_model: bool = True) -> DeveloperResult:
+    def compile(self, specification: PipelineSpec, *, assess_with_model: bool = True,
+                clarification: list[dict] | None = None) -> DeveloperResult:
         try:
             checked = PipelineSpec.from_json(specification.to_json())
             sql = compile_pipeline(checked)
@@ -48,7 +49,8 @@ class PipelineDeveloper:
                     "verdict. Schema: "
                     + json.dumps(DeveloperAssessment.model_json_schema(), ensure_ascii=False)
                 ),
-                user_payload={"pipeline_spec": checked.model_dump(mode="json"),
+                user_payload={**({"clarification_answers": clarification} if clarification else {}),
+                              "pipeline_spec": checked.model_dump(mode="json"),
                               "compiled_stage_ids": list(stage_sql)},
             ))
             assessment = DeveloperAssessment.model_validate_json(response.content)

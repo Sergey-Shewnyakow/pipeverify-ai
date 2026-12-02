@@ -59,6 +59,12 @@ class ProviderConfig(BaseModel):
             raise ValueError("max_cost_usd requires explicit input and output token prices")
         return self
 
+    def budget_settings(self) -> dict:
+        return self.model_dump(mode="json", include={
+            "max_requests", "max_total_tokens", "max_elapsed_seconds", "max_cost_usd",
+            "input_cost_per_million_tokens", "output_cost_per_million_tokens", "max_output_tokens",
+        })
+
     @classmethod
     def from_env(cls) -> ProviderConfig:
         try:
@@ -421,10 +427,24 @@ class MeteredProvider:
         self.config = config
         self.stats = ProviderStats()
         self.started = time.perf_counter()
+        self.prior_seconds = 0.0
+        self.reserve_call = None
+        self.before_transport = None
         self.on_call_started = on_call_started
         self.on_call_finished = on_call_finished
 
+    def restore(self, stats: ProviderStats):
+        if stats.requests >= self.stats.requests:
+            self.stats = stats.model_copy(deep=True)
+        self.prior_seconds = max(self.stats.active_seconds, self.stats.duration_ms / 1000)
+        self.started = time.perf_counter()
+
+    def snapshot(self):
+        self.stats.active_seconds = self.prior_seconds + (time.perf_counter() - self.started)
+        return self.stats.model_copy(deep=True)
+
     def _record_call(self, call: ProviderCall) -> None:
+        self.stats.active_seconds = self.prior_seconds + (time.perf_counter() - self.started)
         self.stats.calls.append(call)
         if self.on_call_finished is not None:
             try:
@@ -440,7 +460,7 @@ class MeteredProvider:
             raise ProviderError("input_limit", "model input size limit reached")
         if self.stats.requests >= self.config.max_requests:
             raise ProviderError("request_limit", "model request limit reached")
-        if time.perf_counter() - self.started >= self.config.max_elapsed_seconds:
+        if self.prior_seconds + time.perf_counter() - self.started >= self.config.max_elapsed_seconds:
             raise ProviderError("time_limit", "model time limit reached")
         if (self.stats.prompt_tokens + self.stats.completion_tokens
                 >= self.config.max_total_tokens):
@@ -448,14 +468,32 @@ class MeteredProvider:
         if (self.config.max_cost_usd is not None and self.stats.cost_usd is not None
                 and self.stats.cost_usd >= self.config.max_cost_usd):
             raise ProviderError("cost_limit", "model cost limit reached")
+        output_limit = self.config.max_output_tokens
+        if self.config.provider != "mock":
+            available = self.config.max_total_tokens - self.stats.prompt_tokens - self.stats.completion_tokens
+            output_limit = min(output_limit, available - prompt_bytes - 256)
+            if output_limit <= 0:
+                raise ProviderError("token_limit", "remaining token budget cannot cover the next request")
         if self.config.max_cost_usd is not None and self.config.provider != "mock":
             # UTF-8 bytes overestimate normal text tokenization; reserve the
             # entire output allowance before issuing a billable request.
             projected = (Decimal(prompt_bytes + 256) * self.config.input_cost_per_million_tokens
-                         + Decimal(self.config.max_output_tokens)
+                         + Decimal(output_limit)
                          * self.config.output_cost_per_million_tokens) / Decimal(1_000_000)
             if (self.stats.cost_usd or Decimal("0")) + projected > self.config.max_cost_usd:
                 raise ProviderError("cost_limit", "model cost budget cannot cover the next request")
+        if self.reserve_call:
+            # A crash may leave an issued request's usage unknown. Reserve before transport,
+            # replacing the reservation with actual usage when the provider returns.
+            reserved = self.snapshot()
+            reserved.requests += 1
+            if self.config.provider != "mock":
+                reserved.prompt_tokens += prompt_bytes + 256
+                reserved.completion_tokens += output_limit
+                reserved.active_seconds = min(self.config.max_elapsed_seconds, reserved.active_seconds + self.config.timeout_seconds)
+                if self.config.max_cost_usd is not None:
+                    reserved.cost_usd = (reserved.cost_usd or Decimal(0)) + projected
+            self.reserve_call(reserved)
         start = time.perf_counter()
         self.stats.requests += 1
         if self.on_call_started is not None:
@@ -463,10 +501,12 @@ class MeteredProvider:
                 self.on_call_started(request.agent, self.config.model)
             except Exception:
                 _logger.exception("agent activity callback failed")
+        if self.before_transport:
+            self.before_transport()
         try:
-            remaining = self.config.max_elapsed_seconds - (start - self.started)
+            remaining = self.config.max_elapsed_seconds - self.prior_seconds - (start - self.started)
             bounded = self.config.model_copy(update={
-                "timeout_seconds": min(self.config.timeout_seconds, remaining)})
+                "timeout_seconds": min(self.config.timeout_seconds, remaining), "max_output_tokens": output_limit})
             response = self.provider.complete(request, bounded)
         except ProviderError as error:
             self.stats.errors += 1

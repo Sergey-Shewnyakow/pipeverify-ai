@@ -20,14 +20,15 @@ from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
-from agents.models import ConfirmedRequirements, Counterexample, OrchestrationResult, ProviderCall, ProviderStats, TraceEvent
-from agents.orchestrator import PipelineOrchestrator
+from agents.models import ClarificationReply, OrchestrationResult, ProviderCall, ProviderStats, TraceEvent
+from agents.orchestrator import PipelineOrchestrator, can_retry_binding, run_pause, validate_reply
+from agents.contract_review import decide_review, prepare_review
+from agents.models import ContractDecision, RequirementsSpec
 from agents.provider import DemoMockProvider, ProviderConfig, provider_from_config
-from agents.repair_cycle import BoundedRepairCycle
 from backend.demo import demo_pipeline
 from backend.models import Column, PipelineSpec, Schema, Source
 from backend.run import run_pipeline
@@ -78,7 +79,9 @@ class RunCreate(BaseModel):
         return value
 
 
-class ClarificationAnswer(BaseModel):
+class LegacyAnalystAnswer(BaseModel):
+    """Original client format for revising an analyst task."""
+    model_config = {"extra": "forbid"}
     task_text: str = Field(min_length=1, max_length=2000)
 
 
@@ -120,6 +123,15 @@ def _ordered_sources(items: list[dict]) -> list[Source]:
 
 def _public_run(row: dict) -> dict:
     result = json.loads(row["result_json"]) if row["result_json"] else None
+    review = result.get("contract_review") if result else None
+    if (row["status"] == "awaiting_confirmation" and result and result.get("requirements")
+            and (review is None or not review.get("decision"))):
+        review = prepare_review(RequirementsSpec.model_validate(result["requirements"])).model_dump(mode="json")
+    pause = result.get("pause") if result else None
+    if not pause and row["status"] in {"awaiting_confirmation", "ready_for_verification",
+                                       "verification_failed", "needs_clarification", "verification_incomplete"} and result:
+        recovered = run_pause(OrchestrationResult.model_validate(result))
+        pause = recovered.model_dump(mode="json") if recovered else None
     attempts = result.get("attempts", []) if result else []
     latest = attempts[-1] if attempts else None
     report = latest.get("report") if latest else None
@@ -127,7 +139,9 @@ def _public_run(row: dict) -> dict:
                           "verified" if report["status"] == "passed" else
                           "check_failed" if report["status"] == "violation" else "inconclusive")
     return {
-        "id": row["id"], "project_id": row["project_id"],
+        "id": row["id"], "project_id": row["project_id"], "run_version": row.get("run_version", 0),
+        "can_resume": row["phase"] == "interrupted" and bool(row.get("command_json")),
+        "remaining_budget": _remaining_budget(row, result),
         "project_name": row.get("project_name"), "task_text": row["task_text"],
         "source_ids": json.loads(row["source_ids_json"]),
         "mode": row["mode"], "demo_fault": row["demo_fault"],
@@ -137,6 +151,8 @@ def _public_run(row: dict) -> dict:
         "verification_state": verification_state,
         "trace": json.loads(row["trace_json"]),
         "requirements": result.get("requirements") if result else None,
+        "contract_review": review, "pause": pause,
+        "prior_branch_count": len(result.get("prior_branches", [])) if result else 0,
         "errors": result.get("errors", []) if result else [],
         "failure_kind": result.get("failure_kind") if result else None,
         "attempt_count": len(attempts), "version_count": len(result.get("versions", [])) if result else 0,
@@ -148,6 +164,22 @@ def _public_run(row: dict) -> dict:
     }
 
 
+def _remaining_budget(row, result):
+    limits = json.loads(row.get("limits_json") or "{}")
+    usage = json.loads(row.get("usage_json") or "{}") or (result or {}).get("provider_stats", {})
+    tokens = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+    elapsed = max(usage.get("active_seconds", 0), usage.get("duration_ms", 0) / 1000)
+    return {
+        "repairs": (result or {}).get("remaining_repairs") if (result or {}).get("remaining_repairs") is not None
+                   else max(0, row["max_repair_attempts"] - max(0, len((result or {}).get("versions", [])) - 1)),
+        "requests": max(0, limits["max_requests"] - usage.get("requests", 0)) if limits else None,
+        "tokens": max(0, limits["max_total_tokens"] - tokens) if limits else None,
+        "seconds": max(0, limits["max_elapsed_seconds"] - elapsed) if limits else None,
+        "cost_usd": str(max(Decimal(0), Decimal(limits["max_cost_usd"]) - Decimal(usage.get("cost_usd") or "0")))
+                    if limits.get("max_cost_usd") is not None else None,
+    }
+
+
 def _config_for(mode: str) -> ProviderConfig:
     if mode in {"demo_fixture", "mock_uploaded"}:
         return ProviderConfig(provider="mock", model="teaching-mock-v1")
@@ -155,17 +187,6 @@ def _config_for(mode: str) -> ProviderConfig:
     if mode == "llm" and configured.provider == "mock":
         raise ValueError("Real LLM is not configured")
     return configured
-
-
-def _merged_stats(first: ProviderStats, second: ProviderStats) -> ProviderStats:
-    calls = first.calls + second.calls
-    cost = (None if any(call.cost_usd is None for call in calls)
-            else sum((call.cost_usd or Decimal("0") for call in calls), Decimal("0")))
-    return ProviderStats(requests=len(calls), errors=sum(call.error_code is not None for call in calls),
-                         duration_ms=first.duration_ms + second.duration_ms,
-                         prompt_tokens=sum(call.prompt_tokens or 0 for call in calls),
-                         completion_tokens=sum(call.completion_tokens or 0 for call in calls),
-                         cost_usd=cost, calls=calls)
 
 
 class _Cancelled(Exception):
@@ -186,7 +207,8 @@ def create_app(data_root: Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
-        executor.shutdown(wait=False, cancel_futures=False)
+        store.interrupt_owned()
+        executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(title="PipeVerify AI API", version="0.1.0", lifespan=lifespan)
     app.state.store = store
@@ -195,7 +217,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
         allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-Run-Version"],
     )
 
     def project_or_404(project_id: str) -> dict:
@@ -216,8 +238,13 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             raise HTTPException(404, "Run result is not available yet")
         return json.loads(run["result_json"])
 
-    def submit(run_id: str, *, action: Literal["analyze", "design", "verify", "repair",
-                                             "clarify"]) -> None:
+    def claim(run, action, phase, expected, **fields):
+        version = store.claim(run, action, phase, expected=expected, **fields)
+        if version is None:
+            raise HTTPException(409, "Состояние запуска изменилось. Обновите страницу.")
+        return version
+
+    def submit(run_id: str, version: int) -> None:
         def worker() -> None:
             run = store.get_run(run_id)
             if run is None:
@@ -226,19 +253,24 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             heartbeat_stop = Event()
             heartbeat_thread: Thread | None = None
             try:
-                def check_cancelled() -> None:
-                    current = store.get_run(run_id)
-                    if current is None or current["status"] == "cancelled":
+                def write(**fields):
+                    if not store.worker_update(run_id, version, **fields):
                         raise _Cancelled()
 
-                check_cancelled()
-                store.update_run(run_id, status="running", phase={
-                    "analyze": "analyst", "clarify": "analyst", "design": "architect",
-                    "verify": "verification", "repair": "verifier",
-                }[action], unless_cancelled=True)
+                def check_cancelled():
+                    current = store.get_run(run_id)
+                    if not current or current["run_version"] != version or current["status"] != "running":
+                        raise _Cancelled()
+
+                if run["run_version"] != version or not run["command_json"]:
+                    return
+                command = json.loads(run["command_json"])
+                action = command["action"]
+                reply = ClarificationReply.model_validate(command["reply"]) if command.get("reply") else None
+                write(expected="queued", status="running")
                 def heartbeat() -> None:
                     while not heartbeat_stop.wait(5):
-                        store.touch_run(run_id)
+                        store.touch_run(run_id, version)
 
                 heartbeat_thread = Thread(target=heartbeat, name=f"pipeverify-heartbeat-{run_id}",
                                           daemon=True)
@@ -251,6 +283,10 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                     raise ValueError("Selected source was removed")
                 sources = _ordered_sources(source_items)
                 config = _config_for(run["mode"])
+                if run["limits_json"]:
+                    config = ProviderConfig.model_validate(config.model_dump() | json.loads(run["limits_json"]))
+                else:
+                    write(limits_json=json.dumps(config.budget_settings()))
                 provider = TracedProvider(
                     DemoMockProvider(demo_fault=run["demo_fault"])
                     if config.provider == "mock" else provider_from_config(config),
@@ -263,9 +299,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                 def progress(event: TraceEvent) -> None:
                     check_cancelled()
                     history.append(event.model_dump(mode="json"))
-                    store.update_run(run_id, phase=event.agent,
-                                     trace_json=json.dumps(history, ensure_ascii=False),
-                                     unless_cancelled=True)
+                    write(phase=event.agent, trace_json=json.dumps(history, ensure_ascii=False))
                     if not (event.agent in {"analyst", "architect"}
                             and event.event == "started"):
                         store.append_activity(run_id, event.agent, event.event, event.detail,
@@ -276,6 +310,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                                           "Model request started", model=model)
 
                 def model_call_finished(call: ProviderCall) -> None:
+                    write(usage_json=orchestrator.workflow.measured.stats.model_dump_json())
                     store.append_activity(
                         run_id, call.agent,
                         "model_call_failed" if call.error_code else "model_call_completed",
@@ -286,79 +321,45 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                         cost_usd=str(call.cost_usd) if call.cost_usd is not None else None,
                         error_code=call.error_code,
                     )
-                if action in {"analyze", "clarify", "design"}:
-                    if action in {"design", "clarify"} and previous is None:
+                def checkpoint(state, stage):
+                    write(command_json=json.dumps({"action": "continue", "stage": stage}),
+                          result_json=state.model_dump_json(), usage_json=state.provider_stats.model_dump_json(), phase=stage)
+
+                orchestrator = PipelineOrchestrator(
+                    config=config, provider=provider, max_repair_attempts=run["max_repair_attempts"],
+                    on_call_started=model_call_started, on_call_finished=model_call_finished, on_checkpoint=checkpoint,
+                )
+                meter = orchestrator.workflow.measured
+                meter.before_transport = check_cancelled
+                meter.reserve_call = lambda stats: write(usage_json=stats.model_dump_json())
+                if run["usage_json"]:
+                    budget = ProviderStats.model_validate_json(run["usage_json"])
+                    meter.restore(budget)
+                    if previous:
+                        previous.provider_stats = budget
+                directory = store.project_dir(run["project_id"])
+                if action == "continue":
+                    outcome = orchestrator.continue_checkpoint(previous, directory, command["stage"],
+                                                               staged=bool(run["defer_verification"]), on_progress=progress)
+                elif action in {"analyze", "design"}:
+                    if action == "design" and previous is None:
                         raise ValueError("Previous requirements are missing")
-                    outcome = PipelineOrchestrator(
-                        config=config, provider=provider,
-                        max_repair_attempts=run["max_repair_attempts"],
-                        on_call_started=model_call_started,
-                        on_call_finished=model_call_finished,
-                    ).run(
-                        run_id, run["task_text"], sources, store.project_dir(run["project_id"]),
-                        confirm_requirements=action == "design",
-                        stop_after_compile=action == "design" and bool(run["defer_verification"]),
-                        previous_result=previous if action in {"design", "clarify"} else None,
+                    outcome = orchestrator.run(
+                        run_id, run["task_text"], sources, directory, confirm_requirements=action == "design",
+                        stop_after_compile=bool(run["defer_verification"]), previous_result=previous,
                         on_progress=progress,
                     )
-                elif action == "verify":
-                    if previous is None or previous.status != "ready_for_verification":
-                        raise ValueError("Pipeline is not ready for verification")
-                    spec = previous.versions[-1].specification
-                    report = VerificationEngine().verify(spec, store.project_dir(run["project_id"]))
-                    violations = [check for check in report.checks if check.status == "violation"]
-                    status = ("completed" if report.passed else "verification_failed"
-                              if violations else "verification_incomplete")
-                    old = previous.attempts[-1]
-                    updated = old.model_copy(update={
-                        "report": report,
-                        "status": "passed" if report.passed else "violation" if violations else "incomplete",
-                        "violated_contract_ids": sorted({check.contract_id for check in violations
-                                                         if check.contract_id}),
-                        "counterexamples": [Counterexample(
-                            check_id=check.id, contract_id=check.contract_id,
-                            task_ids=check.task_ids, message=check.detail,
-                            expected=check.expected, observed=check.observed,
-                        ) for check in violations],
-                    })
-                    trace = previous.trace + [TraceEvent(
-                        sequence=len(previous.trace) + 1, agent="orchestrator",
-                        event="verification_finished", detail=report.status)]
-                    outcome = previous.model_copy(update={
-                        "status": status, "attempts": previous.attempts[:-1] + [updated],
-                        "trace": trace,
-                    })
                 else:
-                    if previous is None or previous.status != "verification_failed":
-                        raise ValueError("A verified violation is required before repair")
-                    if previous.requirements is None:
-                        raise ValueError("Confirmed requirements are unavailable")
-                    confirmed = ConfirmedRequirements(specification=previous.requirements,
-                                                      confirmed_by="user")
-                    repaired = BoundedRepairCycle(
-                        provider or provider_from_config(config), config,
-                        max_repair_attempts=run["max_repair_attempts"],
-                        assess_initial_with_model=False,
-                        on_call_started=model_call_started,
-                        on_call_finished=model_call_finished,
-                    ).run(previous.versions[-1].specification, confirmed,
-                          store.project_dir(run["project_id"]), request_id=run_id)
-                    trace = previous.trace + [item.model_copy(update={
-                        "sequence": len(previous.trace) + index + 1})
-                        for index, item in enumerate(repaired.trace)]
-                    outcome = repaired.model_copy(update={
-                        "requirements": previous.requirements,
-                        "architecture": previous.architecture,
-                        "trace": trace, "metrics": previous.metrics + repaired.metrics,
-                        "provider_stats": _merged_stats(previous.provider_stats,
-                                                        repaired.provider_stats),
-                    })
+                    if previous is None:
+                        raise ValueError("Missing run checkpoint")
+                    outcome = orchestrator.resume(previous, directory, action=action, reply=reply,
+                                                  staged=bool(run["defer_verification"]), on_progress=progress)
                 check_cancelled()
-                store.update_run(run_id, status=outcome.status, phase="finished",
+                write(finish=True, status=outcome.status, owner=None, command_json=None, phase=outcome.pause.role if outcome.pause else "finished",
                                  trace_json=json.dumps([item.model_dump(mode="json")
                                                         for item in outcome.trace], ensure_ascii=False),
-                                 result_json=outcome.model_dump_json(), unless_cancelled=True)
-                if action in {"analyze", "clarify"} and outcome.requirements:
+                                 result_json=outcome.model_dump_json(), usage_json=outcome.provider_stats.model_dump_json())
+                if (action == "analyze" or (reply and reply.revised_task)) and outcome.requirements:
                     trace_writer.artifact("analyst", "извлечённые требования", {
                         "requirements": [item.model_dump(mode="json")
                                          for item in outcome.requirements.requirements],
@@ -371,10 +372,10 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                                       for item in outcome.architecture.decisions],
                         "pipeline": outcome.architecture.pipeline.model_dump(mode="json"),
                     })
-                if action in {"design", "repair"} and outcome.attempts:
+                if action in {"design", "repair", "clarify"} and outcome.attempts:
                     trace_writer.artifact("developer", "скомпилированный SQL",
                                           outcome.attempts[-1].developer.model_dump(mode="json"))
-                if action == "repair":
+                if action in {"repair", "clarify", "design"} and any(a.repair for a in outcome.attempts):
                     trace_writer.artifact("verifier", "предложения и итог ремонта", {
                         "proposals": [item.repair.model_dump(mode="json")
                                       for item in outcome.attempts if item.repair],
@@ -383,15 +384,11 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                         "report_statuses": [item.report.status for item in outcome.attempts
                                             if item.report],
                     })
-                store.append_activity(run_id, "orchestrator", "operation_finished",
-                                      outcome.status)
             except _Cancelled:
                 return
             except Exception as error:
-                if store.get_run(run_id) and store.get_run(run_id)["status"] != "cancelled":
-                    store.update_run(run_id, status="failed", phase="failed",
-                                     error=f"{type(error).__name__}: {error}"[:500],
-                                     unless_cancelled=True)
+                if store.worker_update(run_id, version, status="failed", phase="failed", owner=None,
+                                       error=f"{type(error).__name__}: {error}"[:500]):
                     store.append_activity(run_id, "orchestrator", "operation_failed",
                                           type(error).__name__)
             finally:
@@ -428,7 +425,7 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             "stock_text": DemoMockProvider.STOCK_TEXT,
             "max_upload_bytes": MAX_SOURCE_BYTES,
             "supported_operations": ["read", "select", "filter", "join", "calculate",
-                                     "aggregate", "cast"],
+                                     "aggregate", "cast", "compare"],
             "postgresql_available": False,
             "airflow_available": bool(os.getenv("PIPEVERIFY_AIRFLOW_TEST_API_URL")),
             "clickhouse_available": False,
@@ -966,62 +963,94 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                                   mode, payload.demo_fault, payload.max_repair_attempts,
                                   payload.defer_verification)
         store.append_activity(record["id"], "orchestrator", "queued", "analyze")
-        submit(record["id"], action="analyze")
+        submit(record["id"], record["run_version"])
         return _public_run(record)
 
     @app.post("/api/runs/{run_id}/confirm", status_code=202)
-    def confirm_run(run_id: str):
+    def confirm_run(run_id: str, payload: ContractDecision, expected: int = Header(ge=0, alias="X-Run-Version")):
         run = run_or_404(run_id)
         if run["status"] != "awaiting_confirmation":
             raise HTTPException(409, "Run is not awaiting requirement confirmation")
-        store.update_run(run_id, status="queued", phase="architect")
+        pending = OrchestrationResult.model_validate_json(run["result_json"])
+        if pending.requirements is None:
+            raise HTTPException(409, "Требования недоступны")
+        try:
+            review = decide_review(pending.requirements, payload)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        updated = pending.model_copy(update={"contract_review": review})
+        version = claim(run, "design", "architect", expected, result=updated.model_dump_json())
+        store.append_activity(run_id, "orchestrator", "contract_confirmed" if payload.accept else "contract_declined",
+                              review.revision)
         store.append_activity(run_id, "orchestrator", "requirements_confirmed",
                               "User confirmed extracted requirements")
-        submit(run_id, action="design")
+        submit(run_id, version)
         return _public_run(run_or_404(run_id))
 
     @app.post("/api/runs/{run_id}/clarify", status_code=202)
-    def clarify_run(run_id: str, payload: ClarificationAnswer):
+    def clarify_run(run_id: str, payload: ClarificationReply | LegacyAnalystAnswer, expected: int = Header(ge=0, alias="X-Run-Version")):
         run = run_or_404(run_id)
-        if run["status"] != "needs_clarification":
+        if run["status"] not in {"needs_clarification", "verification_incomplete"}:
             raise HTTPException(409, "Run is not awaiting clarification")
-        if run["mode"] in {"demo_fixture", "mock_uploaded"} and payload.task_text not in {
-            DemoMockProvider.DEMO_TEXT, DemoMockProvider.STOCK_TEXT}:
+        previous = OrchestrationResult.model_validate_json(run["result_json"])
+        pause = previous.pause or run_pause(previous)
+        if isinstance(payload, LegacyAnalystAnswer):
+            if not pause or pause.role != "analyst" or previous.exchanges:
+                raise HTTPException(409, "Укажите конкретную паузу и ответ для запросившего агента.")
+            payload = ClarificationReply(pause_id=pause.id, revised_task=payload.task_text)
+        try:
+            pause = validate_reply(previous, payload)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        revised = payload.revised_task.strip() if payload.revised_task else None
+        if revised and run["mode"] in {"demo_fixture", "mock_uploaded"} and revised not in {
+                DemoMockProvider.DEMO_TEXT, DemoMockProvider.STOCK_TEXT}:
             raise HTTPException(422, "Mock mode needs a complete supported task statement")
-        store.update_run(run_id, status="queued", phase="analyst",
-                         task_text=payload.task_text.strip())
-        store.append_activity(run_id, "orchestrator", "clarification_submitted",
-                              "User supplied clarification")
-        submit(run_id, action="clarify")
+        role = "analyst" if revised else pause.role
+        version = claim(run, "clarify", role, expected, task=revised or run["task_text"],
+                        command={"action": "clarify", "reply": payload.model_dump(mode="json")})
+        store.append_activity(run_id, role, "clarification_submitted", pause.id)
+        submit(run_id, version)
         return _public_run(run_or_404(run_id))
 
     @app.post("/api/runs/{run_id}/verify", status_code=202)
-    def verify_run(run_id: str):
+    def verify_run(run_id: str, expected: int = Header(ge=0, alias="X-Run-Version")):
         run = run_or_404(run_id)
-        if run["status"] != "ready_for_verification":
+        retry_binding = (run["status"] == "verification_incomplete" and run["result_json"]
+                         and can_retry_binding(OrchestrationResult.model_validate_json(run["result_json"])))
+        if run["status"] != "ready_for_verification" and not retry_binding:
             raise HTTPException(409, "Run is not ready for verification")
-        store.update_run(run_id, status="queued", phase="verification")
+        version = claim(run, "verify", "verification", expected)
         store.append_activity(run_id, "orchestrator", "verification_requested")
-        submit(run_id, action="verify")
+        submit(run_id, version)
         return _public_run(run_or_404(run_id))
 
     @app.post("/api/runs/{run_id}/repair", status_code=202)
-    def repair_run(run_id: str):
+    def repair_run(run_id: str, expected: int = Header(ge=0, alias="X-Run-Version")):
         run = run_or_404(run_id)
         if run["status"] != "verification_failed":
             raise HTTPException(409, "A detected violation is required before repair")
-        store.update_run(run_id, status="queued", phase="verifier")
+        version = claim(run, "repair", "verifier", expected)
         store.append_activity(run_id, "orchestrator", "repair_requested")
-        submit(run_id, action="repair")
+        submit(run_id, version)
+        return _public_run(run_or_404(run_id))
+
+    @app.post("/api/runs/{run_id}/resume", status_code=202)
+    def resume_interrupted(run_id: str, expected: int = Header(ge=0, alias="X-Run-Version")):
+        run = run_or_404(run_id)
+        if run["phase"] != "interrupted" or not run["command_json"] or run["status"] != "failed":
+            raise HTTPException(409, "Нет прерванной операции для продолжения")
+        command = json.loads(run["command_json"])
+        version = claim(run, "resume", "resuming", expected, command=command)
+        submit(run_id, version)
         return _public_run(run_or_404(run_id))
 
     @app.post("/api/runs/{run_id}/cancel")
-    def cancel_run(run_id: str):
+    def cancel_run(run_id: str, expected: int = Header(ge=0, alias="X-Run-Version")):
         run = run_or_404(run_id)
         if run["status"] not in {"queued", "running"}:
             raise HTTPException(409, "Only a queued or running operation can be cancelled")
-        store.update_run(run_id, status="cancelled", phase="cancelled",
-                         error="Operation cancelled by user; an in-flight model call may finish in the background")
+        claim(run, "cancel", "cancelled", expected)
         store.append_activity(run_id, "orchestrator", "operation_cancelled",
                               "User cancelled the operation")
         return _public_run(run_or_404(run_id))
@@ -1035,9 +1064,19 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         run_or_404(run_id)
         return store.list_activity(run_id)
 
+    @app.get("/api/runs/{run_id}/llm-calls")
+    def get_llm_calls(run_id: str):
+        from .llm_calls import read_calls
+        run = run_or_404(run_id)
+        return read_calls(store.root, run_id, active=run["status"] in {"queued", "running"})
+
     @app.get("/api/runs/{run_id}/detail")
     def get_run_detail(run_id: str):
-        return run_result_or_404(run_id)
+        result = run_result_or_404(run_id)
+        if "pause" not in result:
+            legacy_pause = run_pause(OrchestrationResult.model_validate(result))
+            result["pause"] = legacy_pause.model_dump(mode="json") if legacy_pause else None
+        return result
 
     @app.get("/api/runs/{run_id}/spec")
     def get_run_spec(run_id: str):

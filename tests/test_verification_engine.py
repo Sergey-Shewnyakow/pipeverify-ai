@@ -41,6 +41,57 @@ def good_report() -> VerificationReport:
     return VerificationEngine().verify(demo_pipeline(), EXAMPLES)
 
 
+@pytest.mark.parametrize("claim_coverage", [False, True])
+def test_unchecked_revenue_threshold_blocks_success(claim_coverage: bool) -> None:
+    def add_threshold(document: dict) -> None:
+        document["requirements"].append({
+            "id": "min_revenue", "text": "Keep customers with revenue over 100000",
+        })
+        if claim_coverage:
+            for contract in document["contracts"]:
+                contract["requirement_ids"].append("min_revenue")
+
+    report = VerificationEngine().verify(mutated_demo(add_threshold), EXAMPLES)
+    assert report.result == [{"customer_id": 1, "revenue": Decimal("55000.00")}]
+    assert report.status == "not_executed"
+    coverage = check(report, "verification_coverage")
+    assert coverage.requirement_ids == ["min_revenue"]
+    assert coverage.observed["min_revenue"]["check_ids"] == []
+    assert coverage.observed["line_price"]["check_ids"] == ["paid_revenue:line_amount"]
+
+
+def test_changed_rule_cannot_reuse_coverage_by_id() -> None:
+    def change_rule(document: dict) -> None:
+        document["requirements"][0]["text"] = "Use only cancelled orders"
+
+    report = VerificationEngine().verify(mutated_demo(change_rule), EXAMPLES)
+    assert check(report, "paid_revenue").status == "passed"
+    assert report.status == "not_executed"
+    assert check(report, "verification_coverage").requirement_ids == ["paid_only"]
+
+
+def test_optional_proposal_does_not_override_confirmed_evidence() -> None:
+    def propose(document: dict) -> None:
+        document["contracts"][0]["provenance"]["status"] = "proposed"
+
+    report = VerificationEngine().verify(mutated_demo(propose), EXAMPLES)
+    assert check(report, "orders_key").status == "not_executed"
+    assert report.passed
+
+
+def test_inapplicable_oracle_cannot_supply_coverage() -> None:
+    spec = demo_pipeline(include_reference_row_count_contract=False)
+    document = spec.model_dump(mode="json")
+    oracle = next(c for c in document["contracts"] if c["id"] == "paid_revenue")
+    document["contracts"] = [oracle]
+    oracle["preconditions"] = [{"kind": "non_empty", "node_id": "orders"}]
+    report = VerificationEngine().verify(document, EXAMPLES, source_rows={"orders": []})
+    coverage = check(report, "verification_coverage")
+    assert report.status == coverage.status == "not_applicable"
+    assert coverage.observed["paid_only"]["status"] == "not_applicable"
+    assert coverage.observed["paid_only"]["reason"] == "precondition not met"
+
+
 def test_reference_checks_and_machine_readable_report(good_report: VerificationReport) -> None:
     assert good_report.passed
     assert good_report.result == [{"customer_id": 1, "revenue": Decimal("55000.00")}]

@@ -28,6 +28,13 @@ VerificationStatus = Literal[
 ]
 
 
+def combined_status(statuses: set[VerificationStatus]) -> VerificationStatus:
+    for status in ("violation", "infrastructure_error", "not_executed", "not_applicable"):
+        if status in statuses:
+            return status
+    return "passed" if statuses else "not_executed"
+
+
 class VerificationCheck(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str
@@ -59,16 +66,12 @@ class VerificationReport(BaseModel):
     def from_checks(cls, *, pipeline_id: str, format_version: str | None,
                     result: list[dict[str, Any]], checks: list[VerificationCheck],
                     sql: str | None = None,
-                    stage_row_counts: dict[str, int] | None = None) -> VerificationReport:
-        statuses = {check.status for check in checks}
-        for status in ("violation", "infrastructure_error", "not_executed", "not_applicable"):
-            if status in statuses:
-                overall = status
-                break
-        else:
-            overall = "passed" if checks else "not_executed"
+                    stage_row_counts: dict[str, int] | None = None,
+                    informational_contracts: set[str] | None = None) -> VerificationReport:
+        statuses = {check.status for check in checks
+                    if not informational_contracts or check.contract_id not in informational_contracts}
         return cls(pipeline_id=pipeline_id, format_version=format_version,
-                   status=overall, result=result, checks=checks, sql=sql,
+                   status=combined_status(statuses), result=result, checks=checks, sql=sql,
                    stage_row_counts=stage_row_counts or {})
 
 

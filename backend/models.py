@@ -81,7 +81,7 @@ class Target(StrictModel):
 
 class OperationBase(StrictModel):
     id: Name
-    inputs: list[Name] = Field(min_length=1)
+    inputs: list[Name] = Field(min_length=1, max_length=1)
     output_schema: Schema
     requirement_ids: list[Name] = Field(default_factory=list)
 
@@ -101,8 +101,27 @@ class Filter(OperationBase):
     equals: str | int
 
 
+class ResultThreshold(StrictModel):
+    operator: Literal["gt", "gte", "lt", "lte"]
+    value: Decimal = Field(allow_inf_nan=False, max_digits=38, decimal_places=10)
+
+    @property
+    def canonical_value(self) -> str:
+        value = format(self.value, "f")
+        return (value.rstrip("0").rstrip(".") if "." in value else value) if self.value else "0"
+
+
+class Compare(OperationBase):
+    """Numeric comparison, with no executable expression supplied by the caller."""
+    kind: Literal["compare"] = "compare"
+    column: Name
+    operator: Literal["gt", "gte", "lt", "lte"]
+    value: Decimal = Field(allow_inf_nan=False, max_digits=38, decimal_places=10)
+
+
 class Join(OperationBase):
     kind: Literal["join"] = "join"
+    inputs: list[Name] = Field(min_length=2, max_length=2)
     how: Literal["inner", "left"]
     left_on: Name
     right_on: Name
@@ -150,8 +169,13 @@ class Cast(OperationBase):
     on_error: Literal["reject", "null"] = "reject"
 
 
-Operation = Annotated[Read | Select | Filter | Join | Derive | Group | Cast,
+Operation = Annotated[Read | Select | Filter | Compare | Join | Derive | Group | Cast,
                       Field(discriminator="kind")]
+
+
+class ReviewedApproval(StrictModel):
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    scope_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ContractProvenance(StrictModel):
@@ -160,8 +184,12 @@ class ContractProvenance(StrictModel):
     status: Literal["proposed", "confirmed", "rejected"]
     confirmed_by: Literal["user", "dataset", "analyst"] | None = None
 
+    approval: ReviewedApproval | None = Field(default=None, exclude_if=lambda value: value is None)
+
     @model_validator(mode="after")
     def llm_confirmation(self) -> ContractProvenance:
+        if self.approval and self.confirmed_by != "user":
+            raise ValueError("a reviewed approval requires user confirmation")
         if self.origin == "llm" and self.status == "confirmed" and self.confirmed_by is None:
             raise ValueError("LLM proposal needs independent confirmation")
         if self.status != "confirmed" and self.confirmed_by is not None:
@@ -203,6 +231,13 @@ class RevenueRelation(StrictModel):
     probe_label: str
     probe_quantity: int = Field(gt=0)
     probe_unit_price: Decimal = Field(ge=0)
+
+
+class CustomerMetricRelation(RevenueRelation):
+    """A customer metric; averages use per-order sums, never per-item averages."""
+    metric: Literal["revenue", "order_count", "average_order"]
+    order_amount_column: Name = "order_total"
+    threshold: ResultThreshold | None = None
 
 
 class StockRelation(StrictModel):
@@ -269,8 +304,8 @@ class LocalContract(ContractBase):
 class CrossStageContract(ContractBase):
     scope: Literal["cross_stage", "metamorphic"]
     rule: Literal["paid_revenue", "cancelled_order_invariance", "stock_balance",
-                  "receipt_increase", "shipment_decrease"]
-    relation: RevenueRelation | StockRelation
+                  "receipt_increase", "shipment_decrease", "customer_metric"]
+    relation: CustomerMetricRelation | RevenueRelation | StockRelation
 
     @model_validator(mode="after")
     def compatible_rule(self) -> CrossStageContract:
@@ -278,6 +313,7 @@ class CrossStageContract(ContractBase):
             ("cross_stage", "paid_revenue"),
             ("metamorphic", "cancelled_order_invariance"),
             ("cross_stage", "stock_balance"),
+            ("cross_stage", "customer_metric"),
             ("metamorphic", "receipt_increase"),
             ("metamorphic", "shipment_decrease"),
         }:
@@ -285,6 +321,8 @@ class CrossStageContract(ContractBase):
         stock_rule = self.rule in {"stock_balance", "receipt_increase", "shipment_decrease"}
         if stock_rule != isinstance(self.relation, StockRelation):
             raise ValueError("contract rule and relation type are incompatible")
+        if (self.rule == "customer_metric") != isinstance(self.relation, CustomerMetricRelation):
+            raise ValueError("customer metric needs its own typed relation")
         return self
 
 

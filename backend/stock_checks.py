@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 from typing import Any
 
@@ -67,6 +68,7 @@ def stock_balance_check(contract: CrossStageContract,
 
 
 def stock_stage_checks(spec: PipelineSpec, contract: CrossStageContract,
+                       sources: dict[str, list[dict[str, Any]]],
                        stages: dict[str, TableSnapshot]) -> list[VerificationCheck]:
     relation = contract.relation
     assert isinstance(relation, StockRelation)
@@ -85,7 +87,24 @@ def stock_stage_checks(spec: PipelineSpec, contract: CrossStageContract,
     joins = [op for op in spec.operations if isinstance(op, Join) and op.id in path]
     calculations = [op for op in spec.operations if isinstance(op, Derive) and op.id in path
                     and op.name == relation.result_balance_column]
-    checks = []
+    valid_types = {relation.receipt_value, relation.shipment_value}
+    invalid_types = sum(row[relation.type_column] not in valid_types
+                        for row in sources[relation.movements_source])
+    checks = [_linked(contract, "input_categories", "violation" if invalid_types else "passed",
+                      "validated movement types in source rows", [relation.movements_source],
+                      expected=0, observed=invalid_types)]
+    target = stages.get(spec.result)
+    if target is None or relation.result_product_column not in target.columns:
+        checks.append(_linked(contract, "product_grain", "not_executed",
+                              "result product keys unavailable", [spec.result]))
+    else:
+        products = Counter(row[relation.product_key] for row in sources[relation.products_source])
+        output_keys = Counter(row[relation.result_product_column] for row in target.rows)
+        checks.append(_linked(contract, "product_grain", "passed" if products == output_keys else "violation",
+                              "compared result product keys and multiplicities with the product source",
+                              [relation.products_source, spec.result],
+                              expected=len(products), observed={"missing": (products - output_keys).total(),
+                                                                "extra": (output_keys - products).total()}))
     for suffix, valid, tasks, expected, observed in (
         ("categories", {relation.receipt_value, relation.shipment_value} <= filter_values,
          [op.id for op in filters], [relation.receipt_value, relation.shipment_value],

@@ -69,7 +69,8 @@ def test_project_demo_sources_and_full_browser_run(tmp_path, monkeypatch):
         assert pending["status"] == "awaiting_confirmation", (pending["error"], pending["errors"])
         assert len(pending["requirements"]["requirements"]) == 3
         assert client.get(f"/api/runs/{run_id}/spec").status_code == 404
-        assert client.post(f"/api/runs/{run_id}/confirm").status_code == 202
+        revision = client.get(f"/api/runs/{run_id}").json()["contract_review"]["revision"]
+        assert client.post(f"/api/runs/{run_id}/confirm", headers={"X-Run-Version": str(client.get(f"/api/runs/{run_id}").json()["run_version"])}, json={"revision": revision, "accept": True}).status_code == 202
         done = _wait(client, run_id, {"completed", "failed", "repair_refused"})
         assert done["status"] == "completed", done["error"]
         assert done["attempt_count"] == 2
@@ -88,6 +89,27 @@ def test_project_demo_sources_and_full_browser_run(tmp_path, monkeypatch):
         assert client.get(f"/api/runs/{run_id}/artifact").headers["content-type"].startswith(
             "application/json")
         assert client.get(f"/api/projects/{project_id}/runs").json()[0]["id"] == run_id
+
+
+def test_declined_contract_is_persisted_and_cannot_verify(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    with TestClient(create_app(tmp_path)) as client:
+        project = client.post("/api/projects", json={"name": "Review"}).json()["id"]
+        client.post(f"/api/projects/{project}/demo-sources")
+        created = client.post(f"/api/projects/{project}/runs", json={
+            "task_text": DemoMockProvider.DEMO_TEXT, "source_ids": ["orders", "order_items"],
+            "provider_mode": "mock", "defer_verification": False,
+        })
+        run_id = created.json()["id"]
+        state = _wait(client, run_id, {"awaiting_confirmation"})
+        decision = {"revision": state["contract_review"]["revision"], "accept": False}
+        assert client.post(f"/api/runs/{run_id}/confirm", headers={"X-Run-Version": str(client.get(f"/api/runs/{run_id}").json()["run_version"])}, json=decision).status_code == 202
+        done = _wait(client, run_id, {"verification_incomplete", "failed", "completed"})
+        assert done["status"] == "verification_incomplete"
+        assert not client.get(f"/api/runs/{run_id}/spec").json()["contracts"]
+    with TestClient(create_app(tmp_path)) as client:
+        review = client.get(f"/api/runs/{run_id}").json()["contract_review"]
+        assert review["decision"] == decision and review["decided_at"]
 
 
 def test_upload_preview_validation_and_mock_availability(tmp_path, monkeypatch):
@@ -155,7 +177,8 @@ def test_uploaded_csv_result_is_not_prefilled_demo_value(tmp_path, monkeypatch):
         assert started.status_code == 202
         run_id = started.json()["id"]
         assert _wait(client, run_id, {"awaiting_confirmation", "failed"})["status"] == "awaiting_confirmation"
-        assert client.post(f"/api/runs/{run_id}/confirm").status_code == 202
+        revision = client.get(f"/api/runs/{run_id}").json()["contract_review"]["revision"]
+        assert client.post(f"/api/runs/{run_id}/confirm", headers={"X-Run-Version": str(client.get(f"/api/runs/{run_id}").json()["run_version"])}, json={"revision": revision, "accept": True}).status_code == 202
         done = _wait(client, run_id, {"completed", "failed", "verification_incomplete"})
         assert done["status"] == "completed", done
         result = client.get(f"/api/runs/{run_id}/result").json()

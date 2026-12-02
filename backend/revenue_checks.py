@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from .executor import ExecutionError, TableSnapshot, execute_pipeline_detailed
-from .models import CrossStageContract, Derive, Filter, Join, PipelineSpec
+from .models import CrossStageContract, Derive, Filter, Group, Join, PipelineSpec
 from .spec_validation import topological_operations
 from .verification import VerificationCheck
 
@@ -46,6 +46,14 @@ def revenue_stage_checks(
              and relation.orders_source in lineage(operation.inputs[0])
              and relation.items_source in lineage(operation.inputs[1])]
     checks: list[VerificationCheck] = []
+    from .requirement_coverage import evidence_catalog, rule_text
+    inner_check = f"{contract.id}:inner_join"
+    catalog = evidence_catalog(relation, contract.id)
+    if any(req.id in contract.requirement_ids and inner_check in catalog.get(rule_text(req.text), ())
+           for req in spec.requirements):
+        checks.append(_linked(contract, "inner_join",
+                              "passed" if joins and all(op.how == "inner" for op in joins) else "violation",
+                              "checked the requested INNER JOIN", [op.id for op in joins] or [spec.result]))
     if joins:
         first = joins[0]
         paid_filters = [operation for operation in ordered
@@ -87,13 +95,18 @@ def revenue_stage_checks(
                               "line amount stage not found", [spec.result]))
         return checks
     calculation = calculations[-1]
-    table = stages.get(calculation.id)
+    grouping = next((operation for operation in reversed(ordered)
+                     if isinstance(operation, Group) and operation.id in path
+                     and any(aggregate.alias == relation.result_revenue_column
+                             for aggregate in operation.aggregates)), None)
+    population_id = grouping.inputs[0] if grouping else calculation.id
+    table = stages.get(population_id)
     target = stages.get(spec.result)
     if table is None or target is None:
         checks.append(_linked(contract, "paid_item_rows", "not_executed",
-                              "required stage was not materialized", [calculation.id]))
+                              "required stage was not materialized", [population_id]))
         checks.append(_linked(contract, "aggregate_flow", "not_executed",
-                              "required stage was not materialized", [calculation.id, spec.result]))
+                              "required stage was not materialized", [population_id, spec.result]))
         return checks
 
     fields = (relation.order_key, relation.item_label_column,
@@ -116,12 +129,12 @@ def revenue_stage_checks(
         else:
             row_status, row_detail = "violation", "paid item rows changed"
         checks.append(_linked(contract, "paid_item_rows", row_status, row_detail,
-                              [calculation.id] + [item.id for item in joins],
+                              list(dict.fromkeys([population_id, calculation.id] + [item.id for item in joins])),
                               expected={"count": expected_count, "rows": list(expected_rows.elements())},
                               observed={"count": actual_count, "rows": list(actual_rows.elements())}))
     except (KeyError, TypeError) as error:
         checks.append(_linked(contract, "paid_item_rows", "not_executed",
-                              f"stage data unavailable: {error}", [calculation.id]))
+                              f"stage data unavailable: {error}", [population_id]))
     try:
         wrong_amounts = [
             row for row in table.rows
@@ -147,11 +160,11 @@ def revenue_stage_checks(
             "passed" if stage_sum == final_sum else "violation",
             "aggregate totals agree across stages" if stage_sum == final_sum
             else "aggregate total changed between line items and final result",
-            [calculation.id, spec.result], expected=stage_sum, observed=final_sum,
+            [population_id, spec.result], expected=stage_sum, observed=final_sum,
         ))
     except (KeyError, TypeError, ArithmeticError) as error:
         checks.append(_linked(contract, "aggregate_flow", "not_executed",
-                              f"stage data unavailable: {error}", [calculation.id, spec.result]))
+                              f"stage data unavailable: {error}", [population_id, spec.result]))
     return checks
 
 

@@ -58,12 +58,67 @@ beforeEach(() => {
 afterEach(() => { cleanup(); queryClient.clear(); vi.unstubAllGlobals() })
 
 describe('рабочий интерфейс', () => {
+  it('позволяет уточнить старый запуск без проверенного контракта', async () => {
+    respond('/api/runs/r1', { ...run, status: 'verification_incomplete', run_version: 12,
+      pause: { id: 'contract-pause', role: 'analyst', return_stage: 'analysis',
+        requirements_revision: 'c'.repeat(64), specification_version: 0, expected_answer: 'revised_task',
+        questions: [{ id: 'contract_rules', question: 'Уточните правила независимой проверки.',
+          reason: 'Исходная формулировка не связана с проверяемым правилом.' }] } })
+    open('/projects/p1/builder?run=r1')
+    expect(await screen.findByRole('heading', { name: 'Нужны уточнения' })).toBeInTheDocument()
+    expect(screen.getByText('Уточните правила независимой проверки.')).toBeInTheDocument()
+    const updated = 'Учитывай только paid, умножай quantity на unit_price и суммируй по customer_id.'
+    fireEvent.change(document.querySelector('#task-text')!, { target: { value: updated } })
+    await userEvent.click(screen.getByRole('button', { name: 'Продолжить с уточнением' }))
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/runs/r1/clarify', expect.objectContaining({
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Run-Version': '12' },
+      body: JSON.stringify({ pause_id: 'contract-pause', revised_task: updated }),
+    })))
+  })
+
+  it('показывает формальное правило и исходные слова перед подтверждением', async () => {
+    const quote = 'Посчитай, сколько каждый клиент потратил на оплаченные заказы.'
+    respond('/api/runs/r1', { ...run, status: 'awaiting_confirmation',
+      requirements: { ...run.requirements, requirements: [{ id: 'paid_only',
+        text: "Оплаченный заказ имеет status = 'paid'.", evidence: quote }] },
+      contract_review: { revision: 'd'.repeat(64), applicability: 'Выручка по клиентам',
+        rules: [{ kind: 'filter', expression: "orders.status = 'paid'", requirement_ids: ['paid_only'] }],
+        gaps: [], decision: null, binding_error: null } })
+    open('/projects/p1/builder?run=r1')
+    expect(await screen.findByText("Фильтр · orders.status = 'paid'")).toBeInTheDocument()
+    expect(screen.getByText(`Основание: «${quote}»`)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Подтвердить и построить DAG/ })).toBeDisabled()
+  })
+
+  it('показывает конкретное поле некорректного ответа агента', async () => {
+    respond('/api/runs/r1', { ...run, status: 'failed', failure_kind: 'response_error', errors: [{
+      agent: 'architect', code: 'invalid_pipeline_spec', message: 'architect output failed validation',
+      details: [{ location: 'operations.3.join.left_on', message: 'Bare column identifier required', type: 'string_pattern_mismatch' }],
+    }] })
+    open('/projects/p1/builder?run=r1')
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('operations.3.join.left_on')).toBeInTheDocument()
+    expect(within(alert).getByText(/Bare column identifier required/)).toBeInTheDocument()
+  })
+
+  it('возобновляет прерванную операцию по сохранённой версии запуска', async () => {
+    respond('/api/runs/r1', { ...run, status: 'failed', phase: 'interrupted', run_version: 7,
+      can_resume: true, remaining_budget: { repairs: 2, requests: 9 } })
+    respond('/api/runs/r1/resume', { ...run, status: 'queued' })
+    open('/projects/p1/builder?run=r1')
+    await userEvent.click(await screen.findByRole('button', { name: 'Продолжить с контрольной точки' }))
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/runs/r1/resume', expect.objectContaining({
+      method: 'POST', headers: { 'X-Run-Version': '7' },
+    })))
+  })
+
   it('открывает каждую основную страницу без ошибки', async () => {
     for (const [path, title] of [
       ['/', 'Обзор платформы'], ['/projects', 'Проекты'], ['/projects/p1/sources', 'Источники данных'],
       ['/projects/p1/builder?run=r1', 'Конструктор конвейера'],
       ['/projects/p1/verification?run=r1', 'Центр проверок'],
       ['/projects/p1/agents?run=r1', 'Активность агентов'],
+      ['/projects/p1/llm?run=r1', 'Запросы и ответы LLM'],
       ['/projects/p1/results?run=r1', 'Результаты'],
     ]) {
       open(path)
@@ -86,6 +141,105 @@ describe('рабочий интерфейс', () => {
     expect(screen.getByText(/вход: 40/)).toBeInTheDocument()
     expect(screen.getByText(/выход: 12/)).toBeInTheDocument()
     expect(screen.queryByText(/секретный запрос/)).not.toBeInTheDocument()
+  })
+
+  it('показывает исходные сообщения модели и фильтрует вызовы по агенту', async () => {
+    const call = {
+      id: '0123456789ab', agent: 'analyst', provider: 'openai_compatible', model: 'local-qwen',
+      started_at: '2026-12-02T10:00:00Z', finished_at: '2026-12-02T10:00:02Z', status: 'completed',
+      system_prompt: 'Extract user rules', user_payload: { text: 'Посчитай количество заказов' },
+      response: '<img src=x onerror="danger()">', error_code: null, duration_ms: 2000,
+      input_tokens: 42, output_tokens: 7, legacy: false,
+    }
+    respond('/api/runs/r1/llm-calls', [call, { ...call, id: '0123456789ac', agent: 'architect',
+      user_payload: { text: 'Build a DAG' }, status: 'failed', response: null, error_code: 'model_timeout' }])
+    open('/projects/p1/llm?run=r1')
+    expect(await screen.findByText(/Посчитай количество заказов/)).toBeInTheDocument()
+    expect(screen.getByText('<img src=x onerror="danger()">')).toBeInTheDocument()
+    expect(document.querySelector('img[src="x"]')).toBeNull()
+    expect(screen.getAllByText('Токены: 42 → 7').length).toBe(2)
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Фильтр по агенту' }), 'architect')
+    expect(screen.queryByText(/Посчитай количество заказов/)).not.toBeInTheDocument()
+    expect(screen.getByText(/Вызов завершился ошибкой: model_timeout/)).toBeInTheDocument()
+  })
+
+  it('показывает запрос во время ожидания и полученный ответ после обновления', async () => {
+    const call = { id: '0123456789ab', agent: 'analyst', provider: 'openai_compatible', model: 'local-qwen',
+      started_at: '2026-12-02T10:00:00Z', finished_at: null, status: 'pending', system_prompt: 'Analyze',
+      user_payload: { text: 'Текущий вопрос' }, response: null, error_code: null,
+      duration_ms: null, input_tokens: null, output_tokens: null, legacy: false }
+    respond('/api/runs/r1', { ...run, status: 'running', phase: 'analyst', mode: 'llm' })
+    respond('/api/runs/r1/llm-calls', [call])
+    open('/projects/p1/llm?run=r1')
+    expect(await screen.findByText(/Текущий вопрос/)).toBeInTheDocument()
+    expect(screen.getByText(/Ответ появится после завершения вызова/)).toBeInTheDocument()
+    respond('/api/runs/r1/llm-calls', [{ ...call, status: 'completed', response: 'Готовый ответ модели' }])
+    await userEvent.click(screen.getByRole('button', { name: 'Обновить' }))
+    expect(await screen.findByText('Готовый ответ модели')).toBeInTheDocument()
+    expect(screen.getByText('Ответ получен')).toBeInTheDocument()
+  })
+
+  it('открывает журнал из навигации с сохранением выбранного запуска', async () => {
+    open('/projects/p1/agents?run=r1')
+    const navigation = await screen.findByRole('navigation', { name: 'Навигация проекта' })
+    await userEvent.click(within(navigation).getByRole('link', { name: 'Запросы и ответы LLM' }))
+    expect(await screen.findByRole('heading', { name: 'Запросы и ответы LLM', level: 1 })).toBeInTheDocument()
+    expect(window.location.search).toBe('?run=r1')
+    expect(await screen.findByText('Сообщений пока нет')).toBeInTheDocument()
+  })
+
+  it('показывает непокрытое правило при незавершённой проверке', async () => {
+    const threshold = { id: 'min_revenue', text: 'Выручка выше 100 000' }
+    const coverage = {
+      id: 'verification_coverage', kind: 'coverage', status: 'not_executed',
+      detail: 'Missing functional evidence for: min_revenue', requirement_ids: [threshold.id],
+      observed: {
+        paid_only: { status: 'passed', contract_id: 'paid_revenue', check_ids: ['paid_revenue:paid_filter'] },
+        min_revenue: { status: 'not_executed', contract_id: null, check_ids: [] },
+      },
+    }
+    respond('/api/runs/r1/detail', {
+      ...detail, versions: [{ ...detail.versions[0], specification: { ...spec, requirements: [...spec.requirements, threshold] } }],
+      attempts: [{ ...detail.attempts[0], report: { ...report, status: 'not_executed', checks: [coverage] } }],
+    })
+    open('/projects/p1/verification?run=r1')
+    expect(await screen.findByRole('heading', { name: 'Покрытие требований' })).toBeInTheDocument()
+    expect(screen.getByText(threshold.text)).toBeInTheDocument()
+    expect(screen.getByText('Нет подтверждённой проверки для этого правила')).toBeInTheDocument()
+    expect(screen.getByText('paid_revenue:paid_filter')).toBeInTheDocument()
+  })
+
+  it('привязывает отдельное решение по контракту к показанной версии', async () => {
+    const revision = 'a'.repeat(64)
+    respond('/api/runs/r1', { ...run, status: 'awaiting_confirmation', contract_review: {
+      revision, applicability: 'Заказы и позиции', decision: null, gaps: [],
+      rules: [{ kind: 'filter', expression: "orders.status = 'paid'", requirement_ids: ['paid_only'] }],
+    } })
+    open('/projects/p1/builder?run=r1')
+    const button = await screen.findByRole('button', { name: /Подтвердить и построить DAG/ })
+    expect(button).toBeDisabled()
+    expect(screen.getByText(/Фильтр · orders.status/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('radio', { name: 'Подтверждаю параметры контракта' }))
+    await userEvent.click(button)
+    await waitFor(() => expect(requests).toContainEqual({
+      path: '/api/runs/r1/confirm', method: 'POST', body: { revision, accept: true },
+    }))
+  })
+
+  it('показывает непроверенную формулу и позволяет явно отклонить контракт', async () => {
+    const revision = 'b'.repeat(64)
+    const gap = 'discount — отсутствует независимая проверка: применить скидку 10%'
+    respond('/api/runs/r1', { ...run, status: 'awaiting_confirmation', contract_review: {
+      revision, applicability: 'Заказы', decision: null, gaps: [gap], rules: [],
+    } })
+    open('/projects/p1/builder?run=r1')
+    expect(await screen.findByText(gap)).toBeInTheDocument()
+    expect(screen.queryByRole('radio', { name: 'Подтверждаю параметры контракта' })).toBeNull()
+    await userEvent.click(screen.getByRole('radio', { name: 'Продолжить без подтверждённого контракта' }))
+    await userEvent.click(screen.getByRole('button', { name: /Подтвердить и построить DAG/ }))
+    await waitFor(() => expect(requests).toContainEqual({
+      path: '/api/runs/r1/confirm', method: 'POST', body: { revision, accept: false },
+    }))
   })
 
   it('создаёт проект и открывает его источники', async () => {
@@ -185,7 +339,10 @@ describe('рабочий интерфейс', () => {
   })
 
   it('сохраняет введённое уточнение вместо возврата к неоднозначной фразе', async () => {
-    respond('/api/runs/r1', { ...run, status: 'needs_clarification', task_text: 'Рассчитайте выручку' })
+    respond('/api/runs/r1', { ...run, status: 'needs_clarification', task_text: 'Рассчитайте выручку', pause: {
+      id: 'p1', role: 'analyst', expected_answer: 'revised_task', return_stage: 'analysis', requirements_revision: 'rev1',
+      specification_version: null, questions: [{ id: 'status_rule', question: 'Какие статусы заказов учитывать?', reason: 'Не указано' }],
+    } })
     respond('/api/runs/r1/detail', { ...detail, status: 'needs_clarification',
       requirements: { ...detail.requirements, clarifications: [{ id: 'status_rule',
         question: 'Какие статусы заказов учитывать?', reason: 'Не указано' }] } })
@@ -196,7 +353,23 @@ describe('рабочий интерфейс', () => {
     await waitFor(() => expect(textarea.value).toBe(capabilities.demo_text))
     await userEvent.click(screen.getByRole('button', { name: 'Продолжить с уточнением' }))
     await waitFor(() => expect(requests).toContainEqual({ path: '/api/runs/r1/clarify',
-      method: 'POST', body: { task_text: capabilities.demo_text } }))
+      method: 'POST', body: { pause_id: 'p1', revised_task: capabilities.demo_text } }))
+  })
+
+  it('отправляет ответ верификатору с идентификаторами паузы и вопроса', async () => {
+    respond('/api/runs/r1', { ...run, status: 'needs_clarification', pause: {
+      id: 'p2', role: 'verifier', return_stage: 'repair', expected_answer: 'question_answers',
+      requirements_revision: 'rev2', specification_version: 0, questions: [
+        { id: 'join', question: 'Какой узел исправить?', reason: 'Пропущен фильтр' }],
+    } })
+    open('/projects/p1/builder?run=r1')
+    const field = await screen.findByRole('textbox', { name: 'Какой узел исправить?' })
+    const send = screen.getByRole('button', { name: 'Продолжить с уточнением' })
+    expect(send).toBeDisabled()
+    await userEvent.type(field, 'joined_items')
+    await userEvent.click(send)
+    await waitFor(() => expect(requests).toContainEqual({ path: '/api/runs/r1/clarify',
+      method: 'POST', body: { pause_id: 'p2', answers: { join: 'joined_items' } } }))
   })
 
   it('строит DAG из PipelineSpec и показывает SQL', async () => {

@@ -33,6 +33,7 @@ async function projectFlow(browser, name, sourceFiles, task, fault, expectedCell
   await page.getByRole('button', { name: /Подтвердить и построить DAG/ }).waitFor({ timeout: 20000 })
   const runId = new URL(page.url()).searchParams.get('run')
   assert.ok(runId && runId.startsWith('run_'))
+  await page.getByRole('radio', { name: 'Подтверждаю параметры контракта' }).check()
   await page.getByRole('button', { name: /Подтвердить и построить DAG/ }).click()
   await page.getByRole('button', { name: 'Запустить проверку' }).waitFor({ timeout: 20000 })
   await page.goto(`${base}/projects/${projectId}/results?run=${runId}`)

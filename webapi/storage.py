@@ -25,6 +25,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "projects").mkdir(exist_ok=True)
         self.db = self.root / "pipeverify.sqlite3"
+        self.owner = uuid4().hex
         self._last_recovery = 0.0
         with self.connection() as con:
             con.executescript("""
@@ -66,9 +67,28 @@ class Store:
                     FOREIGN KEY(project_id) REFERENCES projects(id)
                 );
             """)
+            con.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in con.execute("PRAGMA table_info(runs)")}
             if "defer_verification" not in columns:
                 con.execute("ALTER TABLE runs ADD COLUMN defer_verification INTEGER NOT NULL DEFAULT 0")
+            for name, definition in {
+                "run_version": "INTEGER NOT NULL DEFAULT 0", "owner": "TEXT", "command_json": "TEXT",
+                "usage_json": "TEXT", "limits_json": "TEXT",
+            }.items():
+                if name not in columns:
+                    con.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
+            if "command_json" not in columns:
+                previous = con.execute("""SELECT id,result_json FROM runs WHERE result_json IS NOT NULL
+                    AND (status IN ('queued','running') OR phase='interrupted')""").fetchall()
+                for item in previous:
+                    saved = json.loads(item["result_json"])
+                    phase = saved.get("status")
+                    if phase in {"awaiting_confirmation", "ready_for_verification", "verification_failed",
+                                 "needs_clarification"} and saved.get("requirements"):
+                        con.execute("""UPDATE runs SET status=?,phase=?,task_text=?,error=NULL,
+                            trace_json=?,run_version=run_version+1 WHERE id=?""",
+                            (phase, phase, saved["requirements"]["original_text"],
+                             json.dumps(saved.get("trace", [])), item["id"]))
         self.recover_stale_runs()
 
     def recover_stale_runs(self) -> None:
@@ -76,25 +96,65 @@ class Store:
         now = datetime.now(timezone.utc)
         running_cutoff = (now - timedelta(seconds=90)).isoformat()
         queued_cutoff = (now - timedelta(minutes=10)).isoformat()
-        with self.connection() as con:
-            rows = con.execute("""SELECT id FROM runs WHERE
-                (status='running' AND updated_at<?) OR
-                (status IN ('queued', 'cancel_requested') AND updated_at<?)""",
-                (running_cutoff, queued_cutoff)).fetchall()
-            for row in rows:
-                con.execute("""UPDATE runs SET status='failed', phase='interrupted',
-                    error='Worker stopped before completing this run', updated_at=?
-                    WHERE id=?""", (_now(), row["id"]))
-                con.execute("""INSERT INTO run_activity
-                    (run_id, agent, event, detail, occurred_at)
-                    VALUES (?, 'orchestrator', 'operation_interrupted',
-                            'Worker heartbeat expired', ?)""", (row["id"], _now()))
+        self._interrupt("""(status='running' AND updated_at<?) OR
+                       (status IN ('queued','cancel_requested') AND updated_at<?)""",
+                        (running_cutoff, queued_cutoff))
         self._last_recovery = time.monotonic()
 
-    def touch_run(self, run_id: str) -> None:
+    def interrupt_owned(self):
+        self._interrupt("owner=? AND status IN ('running','queued')", (self.owner,))
+
+    def _interrupt(self, condition, params):
         with self.connection() as con:
-            con.execute("UPDATE runs SET updated_at=? WHERE id=? AND status='running'",
-                        (_now(), run_id))
+            con.execute("BEGIN IMMEDIATE")
+            rows = con.execute(f"SELECT id FROM runs WHERE {condition}", params).fetchall()
+            for row in rows:
+                con.execute("""UPDATE runs SET status='failed', phase='interrupted', owner=NULL,
+                    run_version=run_version+1, error='Worker interrupted', updated_at=? WHERE id=?""",
+                            (_now(), row["id"]))
+                con.execute("""INSERT INTO run_activity (run_id,agent,event,detail,occurred_at)
+                    VALUES (?, 'orchestrator','operation_interrupted','Last checkpoint retained',?)""",
+                            (row["id"], _now()))
+
+    def touch_run(self, run_id: str, version: int | None = None) -> None:
+        with self.connection() as con:
+            con.execute("""UPDATE runs SET updated_at=? WHERE id=? AND status='running'
+                AND (? IS NULL OR run_version=?)""", (_now(), run_id, version, version))
+
+    def claim(self, run, action, phase, *, expected, command=None, result=None, task=None):
+        """Compare and swap the observed state, then persist the command before scheduling."""
+        version = run["run_version"]
+        if version != expected:
+            return None
+        cancelled = action == "cancel"
+        with self.connection() as con:
+            con.execute("BEGIN IMMEDIATE")
+            updated = con.execute("""UPDATE runs SET status=?, phase=?, run_version=run_version+1, owner=?,
+                updated_at=?, command_json=?, result_json=COALESCE(?,result_json),
+                task_text=COALESCE(?,task_text), error=NULL WHERE id=? AND run_version=? AND status=?""",
+                ("cancelled" if cancelled else "queued", phase, None if cancelled else self.owner, _now(),
+                 json.dumps(command or {"action": action}) if not cancelled else None, result, task,
+                 run["id"], version, run["status"]))
+            if updated.rowcount != 1:
+                return None
+        return version + 1
+
+    def worker_update(self, run_id, version, *, expected="running", finish=False, **fields):
+        allowed = {"status", "phase", "result_json", "trace_json", "error", "command_json",
+                   "usage_json", "limits_json", "owner"}
+        if fields.keys() - allowed:
+            raise ValueError("invalid worker update")
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key}=?" for key in fields)
+        with self.connection() as con:
+            updated = con.execute(f"""UPDATE runs SET {assignments}
+                WHERE id=? AND status=? AND run_version=? AND owner=?""",
+                (*fields.values(), run_id, expected, version, self.owner)).rowcount == 1
+            if updated and finish:
+                con.execute("""INSERT INTO run_activity (run_id,agent,event,detail,occurred_at)
+                    VALUES (?, 'orchestrator','operation_finished',?,?)""",
+                            (run_id, fields["status"], fields["updated_at"]))
+            return updated
 
     @contextmanager
     def connection(self):
@@ -208,6 +268,7 @@ class Store:
             "source_ids_json": json.dumps(source_ids), "mode": mode,
             "demo_fault": demo_fault, "max_repair_attempts": max_repair_attempts,
             "defer_verification": int(defer_verification),
+            "owner": self.owner, "run_version": 0, "command_json": json.dumps({"action": "analyze"}),
             "status": "queued", "phase": "analyst", "trace_json": "[]",
             "result_json": None, "error": None, "created_at": now, "updated_at": now,
         }
@@ -215,10 +276,10 @@ class Store:
             con.execute("""INSERT INTO runs
                 (id, project_id, task_text, source_ids_json, mode, demo_fault,
                  max_repair_attempts, defer_verification, status, phase, trace_json, result_json,
-                 error, created_at, updated_at)
+                 error, created_at, updated_at, owner, command_json)
                 VALUES (:id, :project_id, :task_text, :source_ids_json, :mode,
                         :demo_fault, :max_repair_attempts, :defer_verification, :status, :phase,
-                        :trace_json, :result_json, :error, :created_at, :updated_at)
+                        :trace_json, :result_json, :error, :created_at, :updated_at, :owner, :command_json)
             """, item)
         return item
 

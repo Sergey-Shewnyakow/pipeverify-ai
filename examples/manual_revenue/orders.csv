@@ -1,0 +1,7 @@
+order_id,customer_id,status
+101,10,paid
+102,10,paid
+103,20,paid
+104,20,cancelled
+105,30,pending
+106,40,paid

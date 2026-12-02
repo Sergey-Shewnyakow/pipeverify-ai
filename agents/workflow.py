@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from backend.models import Source
 
 from .models import (
-    AgentError, AgentRun, ArchitectureProposal, ConfirmedRequirements,
+    AgentError, AgentRun, ArchitectureProposal, ConfirmedRequirements, ContractReview,
     ProviderCall, RequirementsSpec, TraceEvent,
 )
 from .provider import (
@@ -25,6 +25,7 @@ class FlowState(TypedDict, total=False):
     text: str
     sources: list[dict]
     confirmed: dict
+    contract_review: dict | None
     requirements: dict
     proposal: dict
     status: str
@@ -95,7 +96,8 @@ class AgentWorkflow:
         trace = _event(state, "architect", "started", "pipeline design requested")
         try:
             confirmed = ConfirmedRequirements.model_validate(state["confirmed"])
-            proposal, issues = self.architect.design(confirmed)
+            review = ContractReview.model_validate(state["contract_review"]) if state.get("contract_review") else None
+            proposal, issues = self.architect.design(confirmed, review=review)
         except ProviderError as error:
             issues = [AgentError(agent="architect", code=error.code, message=str(error))]
             proposal = None
@@ -139,7 +141,7 @@ class AgentWorkflow:
         )
 
     def design(self, confirmed: ConfirmedRequirements,
-               previous: AgentRun | None = None) -> AgentRun:
+               previous: AgentRun | None = None, *, review: ContractReview | None = None) -> AgentRun:
         if previous is not None and (previous.status != "awaiting_confirmation"
                                      or previous.requirements != confirmed.specification):
             return AgentRun(status="failed", requirements=previous.requirements,
@@ -149,6 +151,7 @@ class AgentWorkflow:
                             provider_stats=self.measured.stats.model_copy(deep=True))
         final = self.graph.invoke({
             "phase": "design", "confirmed": confirmed.model_dump(mode="json"),
+            "contract_review": review.model_dump(mode="json") if review else None,
             "trace": [item.model_dump(mode="json") for item in previous.trace] if previous else [],
             "errors": [],
         })

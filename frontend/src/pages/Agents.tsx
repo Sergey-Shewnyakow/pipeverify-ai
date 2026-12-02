@@ -42,6 +42,7 @@ export default function Agents() {
       <div><div className="eyebrow">ОРКЕСТРАЦИЯ</div><h1>Активность агентов</h1>
         <p>События, ошибки, запросы модели и проверенные артефакты каждого запуска.</p></div>
       {run && <StatusBadge status={run.status} />}
+      {workspace.runId && <Link className="button button-secondary" to={`/projects/${projectId}/llm?run=${workspace.runId}`}>Запросы и ответы LLM</Link>}
     </div>
     {workspace.run.isError ? <ErrorState error={workspace.run.error} onRetry={() => workspace.run.refetch()} />
       : !workspace.runId ? <EmptyState icon={<Activity size={29} />} title="Агенты ещё не запускались"
@@ -106,7 +107,7 @@ export default function Agents() {
           <div className="activity-columns">
             <section className="surface-card">
               <div className="section-header"><div><div className="eyebrow">ИСТОРИЯ</div><h2>События запуска</h2>
-                <p>Журнал хранится на сервере. Запросы, ответы модели, содержимое таблиц и скрытые рассуждения не записываются.</p>
+                <p>Здесь показана лента событий. Отправленные сообщения и ответы доступны на странице «Запросы и ответы LLM».</p>
               </div></div>
               {events.length ? <div className="event-timeline">{events.map(item => <div className="event-item" key={item.id}>
                 <span className="event-marker" /><div className="event-body">

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
-import { Activity, ArrowRight, Boxes, ChevronDown, ChevronRight, Code2, Database, Gauge, GitBranch, Layers3, Moon, ShieldCheck, Sun } from 'lucide-react'
+import { Activity, ArrowRight, Boxes, ChevronDown, ChevronRight, Code2, Database, Gauge, GitBranch, Layers3, MessageSquare, Moon, ShieldCheck, Sun } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useSearchParams } from 'react-router-dom'
 import { api } from './api'
@@ -10,6 +10,7 @@ import Builder from './pages/Builder'
 import Verification from './pages/Verification'
 import Agents from './pages/Agents'
 import Results from './pages/Results'
+import LlmCalls from './pages/LlmCalls'
 
 export const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 3000 } } })
 
@@ -18,6 +19,7 @@ const workspaceLinks = [
   { segment: 'builder', label: 'Конструктор', icon: GitBranch },
   { segment: 'verification', label: 'Центр проверок', icon: ShieldCheck },
   { segment: 'agents', label: 'Активность агентов', icon: Activity },
+  { segment: 'llm', label: 'Запросы и ответы LLM', icon: MessageSquare },
   { segment: 'results', label: 'Результаты', icon: Code2 },
 ]
 
@@ -89,6 +91,7 @@ function Shell() {
           <Route path="/projects/:projectId/builder" element={<Builder />} />
           <Route path="/projects/:projectId/verification" element={<Verification />} />
           <Route path="/projects/:projectId/agents" element={<Agents />} />
+          <Route path="/projects/:projectId/llm" element={<LlmCalls />} />
           <Route path="/projects/:projectId/results" element={<Results />} />
           <Route path="*" element={<div className="not-found"><h2>Страница не найдена</h2><Link to="/" className="button button-primary">На обзор <ArrowRight size={16} /></Link></div>} />
         </Routes>

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from agents.models import ContractDecision
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -127,7 +129,8 @@ def _scenario_response(fixture, *, text, evidence):
     assert first.provider_stats.requests == 1
     second = PipelineOrchestrator(real_config(), provider).run(
         "test_request", text, fixture.sources, data_dir,
-        confirm_requirements=True, previous_result=first)
+        confirm_requirements=True, previous_result=first,
+        contract_decision=ContractDecision(revision=first.contract_review.revision, accept=True))
     assert second.status == "completed", [
         (check.id, check.status, check.detail)
         for attempt in second.attempts if attempt.report for check in attempt.report.checks
@@ -173,7 +176,7 @@ def test_stock_request_uses_model_answers_and_trusted_oracle():
         1: 18, 2: 5, 3: 8, 4: 0}
 
 
-def test_new_supported_condition_builds_spec_without_claiming_unverified_success():
+def test_condition_without_a_supported_oracle_pauses_before_architecture():
     text = ("Рассчитайте стоимость позиций только отменённых заказов по клиенту: "
             "quantity * unit_price, затем суммируйте по customer_id.")
     document = demo_pipeline().model_dump(mode="json")
@@ -205,13 +208,10 @@ def test_new_supported_condition_builds_spec_without_claiming_unverified_success
     })
     first = PipelineOrchestrator(real_config(), provider).run(
         "cancelled", text, demo_pipeline().sources, Path("examples"))
-    assert first.status == "awaiting_confirmation"
-    result = PipelineOrchestrator(real_config(), provider).run(
-        "cancelled", text, demo_pipeline().sources, Path("examples"),
-        confirm_requirements=True, previous_result=first)
-    assert result.architecture.pipeline.operations[2].equals == "cancelled"
-    assert result.attempts[-1].report.result == [{"customer_id": 2, "revenue": 5000}]
-    assert result.status == "verification_incomplete"
+    assert first.status == "needs_clarification"
+    assert first.requirements.clarifications
+    assert not first.versions and not first.attempts
+    assert [call.agent for call in first.provider_stats.calls] == ["analyst"]
 
 
 def test_invalid_model_json_and_api_failure_have_separate_kinds():

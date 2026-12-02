@@ -9,7 +9,7 @@ type TaskNodeData = { label: string; kind: string; subtitle: string; status: str
 type TaskNodeType = Node<TaskNodeData, 'task'>
 
 const iconByKind = {
-  source: Database, read: Database, select: Table2, filter: Filter,
+  source: Database, read: Database, select: Table2, filter: Filter, compare: Filter,
   join: GitMerge, calculate: Calculator, aggregate: Sigma, cast: Braces,
 } as const
 

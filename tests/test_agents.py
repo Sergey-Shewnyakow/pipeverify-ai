@@ -240,7 +240,7 @@ def test_real_analyst_retries_unquoted_evidence_once() -> None:
         "analyst": [json.dumps(invalid), json.dumps(corrected)],
     }))
     result = workflow.analyze("evidence_retry", text, demo_pipeline().sources)
-    assert result.status == "awaiting_confirmation"
+    assert result.status == "needs_clarification"  # formula and grouping are still unspecified
     assert result.provider_stats.requests == 2
     assert result.requirements.requirements[0].evidence in text
     assert any(item.event == "validation_retry" for item in result.trace)
@@ -256,7 +256,7 @@ def test_real_analyst_expands_evidence_ids_without_trusting_model_quotes() -> No
         "analyst": [json.dumps(response)],
     }))
     result = workflow.analyze("evidence_ids", text, demo_pipeline().sources)
-    assert result.status == "awaiting_confirmation"
+    assert result.status == "needs_clarification"  # no confirmed line-value formula
     assert result.provider_stats.requests == 1
     assert [item.evidence for item in result.requirements.requirements] == [
         "Считать только заказы со status = 'paid'.",

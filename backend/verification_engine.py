@@ -12,7 +12,9 @@ from pydantic import ValidationError
 
 from .compiler import CompilationError, compile_pipeline
 from .executor import ExecutionError, TableSnapshot, execute_pipeline_detailed
-from .models import CrossStageContract, LocalContract, PipelineSpec, Schema, StockRelation
+from .models import CrossStageContract, CustomerMetricRelation, LocalContract, PipelineSpec, Schema, StockRelation
+from .customer_metrics import customer_metric_checks
+from .requirement_coverage import contract_scope_digest, requirement_coverage
 from .revenue_checks import cancelled_order_invariance, revenue_stage_checks
 from .stock_checks import stock_balance_check, stock_metamorphic_check, stock_stage_checks
 from .verification import (
@@ -96,6 +98,8 @@ def _schema_check(node_id: str, schema: Schema, table: TableSnapshot) -> Verific
 
 class VerificationEngine:
     """Runs static and dynamic checks without model calls or generated code."""
+
+    revision = "customer-metrics-v3"
 
     def verify(self, specification: PipelineSpec | dict | str | bytes,
                data_dir: Path, timeout_seconds: float = 10.0, *,
@@ -193,6 +197,11 @@ class VerificationEngine:
                 checks.append(self._contract_status(contract, "not_executed",
                                                     "contract not confirmed"))
                 continue
+            approval = contract.provenance.approval
+            if approval and approval.scope_digest != contract_scope_digest(spec, contract):
+                checks.append(self._contract_status(contract, "not_executed",
+                                                    "Reviewed requirements or contract changed; confirm a new revision"))
+                continue
             if target_rows is None:
                 checks.append(self._contract_status(contract, "not_executed",
                                                     "contract target was not materialized"))
@@ -209,9 +218,11 @@ class VerificationEngine:
                     checks.append(self._contract_status(contract, "not_executed",
                                                         "source grain violation invalidates oracle"))
                 else:
-                    if isinstance(contract.relation, StockRelation):
+                    if isinstance(contract.relation, CustomerMetricRelation):
+                        checks.extend(customer_metric_checks(spec, contract, sources, target_rows))
+                    elif isinstance(contract.relation, StockRelation):
                         checks.append(stock_balance_check(contract, sources, target_rows))
-                        checks.extend(stock_stage_checks(spec, contract, stages))
+                        checks.extend(stock_stage_checks(spec, contract, sources, stages))
                     else:
                         checks.append(cross_stage_check(contract, sources, target_rows, spec))
                         checks.extend(revenue_stage_checks(spec, contract, sources, stages))
@@ -224,11 +235,6 @@ class VerificationEngine:
                     checks.append(cancelled_order_invariance(
                         spec, contract, sources, result, sql, timeout_seconds,
                     ))
-        if not any(isinstance(contract, CrossStageContract)
-                   and contract.scope == "cross_stage" and contract.provenance.confirmed
-                   for contract in spec.contracts):
-            checks.append(_check("verification_coverage", "coverage", "not_executed",
-                                 "no confirmed cross-stage contract; functional result unverified"))
         return self._report(spec, result.rows, checks, sql=sql,
                             stage_row_counts=stage_counts)
 
@@ -253,11 +259,13 @@ class VerificationEngine:
     def _report(spec: PipelineSpec, result: list[dict[str, Any]],
                 checks: list[VerificationCheck], *, sql: str | None = None,
                 stage_row_counts: dict[str, int] | None = None) -> VerificationReport:
+        checks.append(requirement_coverage(spec, checks))
         return VerificationReport.from_checks(
             pipeline_id=spec.id, format_version=spec.format_version,
             result=[{name: _report_value(value) for name, value in row.items()}
                     for row in result], checks=checks, sql=sql,
             stage_row_counts=stage_row_counts,
+            informational_contracts={c.id for c in spec.contracts if not c.provenance.confirmed},
         )
 
 

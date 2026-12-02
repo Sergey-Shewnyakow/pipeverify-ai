@@ -1,4 +1,4 @@
-"""Local, human-readable agent traces. Never expose these files through the API."""
+"""Local agent traces and redacted model call records."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from agents.provider import (CompletionRequest, CompletionResponse, LLMProvider,
                              ProviderConfig, ProviderError)
+from .llm_calls import CALL_ID, redact
 
 
 _SAFE_ID = re.compile(r"^run_[a-z0-9]{32}$")
@@ -34,6 +35,27 @@ class AgentTraceWriter:
             raise ValueError("invalid run id for agent trace")
         self.directory = data_root / "agent_traces" / run_id
         self.run_id = run_id
+        self._secrets = set()
+
+    def _call(self, call_id: str, **fields) -> None:
+        if not CALL_ID.fullmatch(call_id):
+            raise ValueError("invalid model call id")
+        with _TRACE_LOCK:
+            directory = self.directory / "calls"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"{call_id}.json"
+            document = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+            document.update(fields)
+            temporary = directory / f"{call_id}.{uuid4().hex}.tmp"
+            temporary.write_text(json.dumps(redact(document, self._secrets), ensure_ascii=False), encoding="utf8")
+            for attempt in range(5):
+                try:
+                    temporary.replace(path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(.02)  # A Windows reader can briefly hold the old file open.
 
     def path(self, agent: str) -> Path:
         if agent not in _AGENTS:
@@ -70,28 +92,41 @@ class AgentTraceWriter:
         self._append(agent, "\n".join(lines) + "\n\n")
 
     def request(self, request: CompletionRequest, config: ProviderConfig) -> str:
+        self.path(request.agent)
         call_id = uuid4().hex[:12]
-        payload = json.dumps(request.user_payload, ensure_ascii=False, indent=2)
+        if config.api_key:
+            self._secrets.add(config.api_key.get_secret_value())
+        payload_value = redact(request.user_payload, self._secrets)
+        system_prompt = redact(request.system_prompt, self._secrets)
+        payload = json.dumps(payload_value, ensure_ascii=False, indent=2)
+        self._call(call_id, id=call_id, agent=request.agent, provider=config.provider, model=config.model,
+                   started_at=_now(), finished_at=None, status="pending", system_prompt=system_prompt,
+                   user_payload=payload_value, response=None, error_code=None, duration_ms=None,
+                   input_tokens=None, output_tokens=None, legacy=False)
         self._append(request.agent,
             f"## {_now()} — запрос модели `{call_id}`\n"
             f"- Провайдер: {config.provider}\n- Модель: {config.model}\n"
             "- Системная инструкция (отправлена модели):\n\n"
-            f"{_block(request.system_prompt)}\n\n"
+            f"{_block(system_prompt)}\n\n"
             "- Вход агента / пользовательское сообщение (отправлено модели):\n\n"
             f"{_block(payload)}\n\n")
         return call_id
 
     def response(self, agent: str, call_id: str, response: CompletionResponse,
                  duration_ms: float) -> None:
+        content = redact(response.content, self._secrets)
+        self._call(call_id, status="completed", finished_at=_now(), response=content,
+                   duration_ms=duration_ms, input_tokens=response.prompt_tokens, output_tokens=response.completion_tokens)
         self._append(agent,
             f"## {_now()} — ответ модели `{call_id}`\n"
             f"- Модель: {response.model}\n- Длительность, мс: {duration_ms:.1f}\n"
             f"- Входные токены: {response.prompt_tokens if response.prompt_tokens is not None else 'не сообщены'}\n"
             f"- Выходные токены: {response.completion_tokens if response.completion_tokens is not None else 'не сообщены'}\n"
             "- Сырой ответ модели:\n\n"
-            f"{_block(response.content)}\n\n")
+            f"{_block(content)}\n\n")
 
     def error(self, agent: str, call_id: str, code: str, duration_ms: float) -> None:
+        self._call(call_id, status="failed", finished_at=_now(), error_code=code, duration_ms=duration_ms)
         self._append(agent,
             f"## {_now()} — ошибка модели `{call_id}`\n"
             f"- Код: {code}\n- Длительность, мс: {duration_ms:.1f}\n\n")

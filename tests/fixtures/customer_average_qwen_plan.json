@@ -1,0 +1,215 @@
+{
+  "origin": "recorded_local_qwen_architecture",
+  "source_run": "run_6585cc1dbe5f417a8eee1412adcda508",
+  "requirements": {
+    "request_id": "run_6585cc1dbe5f417a8eee1412adcda508",
+    "original_text": "Посчитай средний чек по оплаченным заказам каждого клиента. Для каждой позиции умножь количество на цену.",
+    "sources": [
+      {
+        "id": "orders",
+        "kind": "csv",
+        "file": "orders.csv",
+        "connection_id": null,
+        "namespace": null,
+        "table": null,
+        "input_schema": {
+          "columns": [
+            {
+              "name": "order_id",
+              "type": "integer",
+              "nullable": false
+            },
+            {
+              "name": "customer_id",
+              "type": "integer",
+              "nullable": false
+            },
+            {
+              "name": "status",
+              "type": "text",
+              "nullable": false
+            }
+          ],
+          "grain": [
+            "order_id"
+          ]
+        }
+      },
+      {
+        "id": "order_items",
+        "kind": "csv",
+        "file": "order_items.csv",
+        "connection_id": null,
+        "namespace": null,
+        "table": null,
+        "input_schema": {
+          "columns": [
+            {
+              "name": "order_id",
+              "type": "integer",
+              "nullable": false
+            },
+            {
+              "name": "product",
+              "type": "text",
+              "nullable": false
+            },
+            {
+              "name": "quantity",
+              "type": "integer",
+              "nullable": false
+            },
+            {
+              "name": "unit_price",
+              "type": "decimal",
+              "nullable": false
+            }
+          ],
+          "grain": []
+        }
+      }
+    ],
+    "requirements": [
+      {
+        "id": "req_1",
+        "text": "Оплаченный заказ имеет status = 'paid'.",
+        "evidence": "Посчитай средний чек по оплаченным заказам каждого клиента."
+      },
+      {
+        "id": "req_1_customer_average_order",
+        "text": "Average paid order value per customer_id.",
+        "evidence": "Посчитай средний чек по оплаченным заказам каждого клиента."
+      },
+      {
+        "id": "req_2",
+        "text": "Стоимость позиции определяется как quantity * unit_price.",
+        "evidence": "Для каждой позиции умножь количество на цену."
+      }
+    ],
+    "clarifications": []
+  },
+  "plan": {
+    "operations": [
+      {
+        "id": "read_orders",
+        "kind": "read",
+        "inputs": [
+          "orders"
+        ],
+        "requirement_ids": [
+          "req_1"
+        ]
+      },
+      {
+        "id": "read_order_items",
+        "kind": "read",
+        "inputs": [
+          "order_items"
+        ],
+        "requirement_ids": [
+          "req_2"
+        ]
+      },
+      {
+        "id": "filter_paid_orders",
+        "kind": "filter",
+        "inputs": [
+          "read_orders"
+        ],
+        "column": "status",
+        "equals": "paid",
+        "requirement_ids": [
+          "req_1"
+        ]
+      },
+      {
+        "id": "join_orders_items",
+        "kind": "join",
+        "inputs": [
+          "filter_paid_orders",
+          "read_order_items"
+        ],
+        "how": "inner",
+        "left_on": "order_id",
+        "right_on": "order_id",
+        "requirement_ids": []
+      },
+      {
+        "id": "calculate_line_amount",
+        "kind": "calculate",
+        "inputs": [
+          "join_orders_items"
+        ],
+        "name": "line_amount",
+        "multiply": [
+          "quantity",
+          "unit_price"
+        ],
+        "requirement_ids": [
+          "req_2"
+        ]
+      },
+      {
+        "id": "aggregate_order_total",
+        "kind": "aggregate",
+        "inputs": [
+          "calculate_line_amount"
+        ],
+        "by": [
+          "customer_id",
+          "order_id"
+        ],
+        "aggregates": [
+          {
+            "function": "sum",
+            "column": "line_amount",
+            "alias": "order_total"
+          }
+        ]
+      },
+      {
+        "id": "aggregate_average_order",
+        "kind": "aggregate",
+        "inputs": [
+          "aggregate_order_total"
+        ],
+        "by": [
+          "customer_id"
+        ],
+        "aggregates": [
+          {
+            "function": "avg",
+            "column": "order_total",
+            "alias": "average_order"
+          }
+        ]
+      },
+      {
+        "id": "compare_average_order",
+        "kind": "compare",
+        "inputs": [
+          "aggregate_average_order"
+        ],
+        "column": "average_order",
+        "operator": "gt",
+        "value": 0,
+        "requirement_ids": []
+      }
+    ],
+    "target_operation_id": "compare_average_order",
+    "decisions": [
+      {
+        "decision": "Средний чек по оплаченным заказам каждого клиента рассчитывается как среднее значение суммы заказов по клиентам, где сумма заказа — это сумма произведений количества и цены позиций.",
+        "rationale": "Требование 'средний чек по оплаченным заказам каждого клиента' требует группировки по customer_id и вычисления среднего значения суммы заказов. Сумма заказа определяется как сумма line_amount (quantity * unit_price) по каждой позиции. Группировка по customer_id и order_id позволяет избежать дублирования и обеспечить корректность среднего чека. Сравнение с порогом выполняется после всех агрегаций и является конечной операцией.",
+        "requirement_ids": [
+          "req_1_customer_average_order"
+        ]
+      },
+      {
+        "decision": "Пороговое сравнение выполняется на уровне агрегированных данных по клиентам и используется как конечная операция, чтобы обеспечить соответствие условиям бизнес-логики.",
+        "rationale": "Пороговое сравнение (с оператором и значением из approved_contract.parameters.threshold) должно быть последней операцией в цепочке, так как оно определяет финальный результат. В контракте указано, что сравнение должно быть после последней агрегации и не должно использовать равенство. Поскольку в approved_contract.parameters.threshold отсутствует значение, мы не применяем порог, но в структуре плана оставляем операцию для соответствия формату. В реальности, если threshold отсутствует, операция может быть пропущена или заменена на пустое значение, но в данном случае она сохраняется как требуемая конечная операция.",
+        "requirement_ids": []
+      }
+    ]
+  }
+}
