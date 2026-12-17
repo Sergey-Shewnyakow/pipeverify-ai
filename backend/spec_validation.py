@@ -18,6 +18,7 @@ from .models import (
     Read,
     Schema,
     Select,
+    Project, Distinct, QueryRelation,
     StockRelation,
 )
 
@@ -73,6 +74,17 @@ def _infer(operation, inputs: list[Schema]) -> Schema:
         columns = [_column(source, name, context) for name in operation.columns]
         grain = source.grain if set(source.grain) <= set(operation.columns) else []
         return Schema(columns=columns, grain=grain)
+    if isinstance(operation, Project):
+        if len({item.alias for item in operation.columns}) != len(operation.columns):
+            raise ValueError(f"{context}: duplicate projection alias")
+        columns = [_column(source, item.column, context).model_copy(update={"name": item.alias})
+                   for item in operation.columns]
+        names = {item.column: item.alias for item in operation.columns}
+        grain = [names[name] for name in source.grain] if set(source.grain) <= names.keys() else []
+        return Schema(columns=columns, grain=grain)
+    if isinstance(operation, Distinct):
+        grain = [column.name for column in source.columns] if all(not c.nullable for c in source.columns) else []
+        return Schema(columns=source.columns, grain=grain)
     if isinstance(operation, Filter):
         field = _column(source, operation.column, context)
         if field.type in {"text", "date", "datetime"} and not isinstance(operation.equals, str):
@@ -139,7 +151,7 @@ def _infer(operation, inputs: list[Schema]) -> Schema:
                     raise ValueError(f"{context}: numeric aggregate requires numeric column")
                 result_type = "decimal" if aggregate.function == "avg" else field.type
                 columns.append(Column(name=aggregate.alias, type=result_type,
-                                      nullable=field.nullable))
+                                      nullable=field.nullable or not operation.by))
         return Schema(columns=columns, grain=operation.by)
     if isinstance(operation, Cast):
         field = _column(source, operation.column, context)
@@ -209,6 +221,15 @@ def _validate_contract(contract, spec: PipelineSpec, schemas: dict[str, Schema],
     if not isinstance(contract, CrossStageContract) or contract.target != spec.result:
         raise ValueError(f"{contract.id}: cross-stage target must be pipeline target")
     relation = contract.relation
+    if isinstance(relation, QueryRelation):
+        from .query_semantics import validate_query
+        expected = validate_query(relation, spec.sources)
+        used_sources = {relation.source} | {join.source for join in relation.joins}
+        if not used_sources <= set(contract.related_nodes):
+            raise ValueError(f"{contract.id}: query sources missing from related_nodes")
+        if contract.tolerance != 0 or schemas[contract.target].columns != expected.columns:
+            raise ValueError(f"{contract.id}: query result columns or tolerance differ from confirmed contract")
+        return
     if isinstance(relation, CustomerMetricRelation):
         required_sources = {relation.orders_source}
         if relation.metric != "order_count":

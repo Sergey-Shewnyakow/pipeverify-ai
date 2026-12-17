@@ -32,6 +32,11 @@ beforeEach(() => {
       const { value, status } = overridden[path] as { value: unknown; status: number }
       return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
     }
+    if (method === 'DELETE') {
+      if (path === '/api/projects/p1') respond('/api/projects', [])
+      if (path === '/api/projects/p1/sources/orders') respond('/api/projects/p1/sources', sources.filter(item => item.id !== 'orders'))
+      return Response.json({ deleted: true, deleted_run_ids: ['r1'], cleanup_pending: false })
+    }
     if (method === 'POST' && path === '/api/projects') return Response.json({ ...project, name: body.name })
     if (method === 'POST' && path === '/api/projects/p1/db-connections') return Response.json({
       id: 'db_0123456789abcdef0123456789abcdef', project_id: 'p1', kind: body.kind,
@@ -58,6 +63,165 @@ beforeEach(() => {
 afterEach(() => { cleanup(); queryClient.clear(); vi.unstubAllGlobals() })
 
 describe('рабочий интерфейс', () => {
+  it('показывает последствия удаления проекта и удаляет только после подтверждения', async () => {
+    respond('/api/projects/p1/deletion', { name: project.name, source_count: 2, run_count: 1, blocked: false, token: 'a'.repeat(64) })
+    open('/projects')
+    await userEvent.click(await screen.findByRole('button', { name: `Удалить проект ${project.name}` }))
+    const dialog = await screen.findByRole('dialog', { name: 'Удалить проект?' })
+    expect(await within(dialog).findByText(/Файлов: 2. Связанных запусков: 1/)).toBeInTheDocument()
+    expect(requests.some(item => item.method === 'DELETE')).toBe(false)
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Отмена' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(requests.some(item => item.method === 'DELETE')).toBe(false)
+    await userEvent.click(screen.getByRole('button', { name: `Удалить проект ${project.name}` }))
+    const reopened = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(reopened).getByRole('button', { name: 'Удалить' })).toBeEnabled())
+    await userEvent.click(within(reopened).getByRole('button', { name: 'Удалить' }))
+    expect(await screen.findByText('Проект удалён.')).toBeInTheDocument()
+    await waitFor(() => expect(requests).toContainEqual({ path: '/api/projects/p1', method: 'DELETE', body: { token: 'a'.repeat(64) } }))
+  })
+
+  it('удаляет выбранный источник и обновляет список файлов', async () => {
+    respond('/api/projects/p1/sources/orders/deletion', { name: 'orders.csv', source_count: 1, run_count: 1, blocked: false, token: 'b'.repeat(64) })
+    respond('/api/projects/p1/sources/order_items/preview', { source: sources[1], rows: [], columns: sources[1].source.input_schema.columns, total_rows: 0 })
+    open('/projects/p1/sources')
+    await userEvent.click(await screen.findByRole('button', { name: 'Удалить источник orders.csv' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Удалить источник?' })
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Удалить' })).toBeEnabled())
+    expect(within(dialog).getByText(/использующие её запуски с результатами/)).toBeInTheDocument()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Удалить' }))
+    expect(await screen.findByText('Источник и связанные запуски удалены.')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Удалить источник orders.csv' })).not.toBeInTheDocument())
+    expect(screen.getByRole('button', { name: 'Удалить источник order_items.csv' })).toBeInTheDocument()
+    expect(requests).toContainEqual({ path: '/api/projects/p1/sources/orders', method: 'DELETE', body: { token: 'b'.repeat(64) } })
+  })
+
+  it('запрещает удаление при активной задаче и показывает причину', async () => {
+    respond('/api/projects/p1/deletion', { name: project.name, source_count: 2, run_count: 1, blocked: true, token: 'c'.repeat(64) })
+    open('/projects')
+    await userEvent.click(await screen.findByRole('button', { name: `Удалить проект ${project.name}` }))
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText(/Сейчас выполняются связанные задачи/)).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Удалить' })).toBeDisabled()
+    expect(requests.some(item => item.method === 'DELETE')).toBe(false)
+  })
+
+  it('сохраняет окно и показывает ошибку, если данные изменились до удаления', async () => {
+    respond('/api/projects/p1/deletion', { name: project.name, source_count: 2, run_count: 1, blocked: false, token: 'd'.repeat(64) })
+    respond('/api/projects/p1', { detail: 'Состав данных изменился.' }, 409)
+    open('/projects')
+    await userEvent.click(await screen.findByRole('button', { name: `Удалить проект ${project.name}` }))
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Удалить' })).toBeEnabled())
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Удалить' }))
+    expect(await within(dialog).findByText('Состав данных изменился.')).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it.each(['question_answers', 'revised_task'])('отправляет короткий ответ аналитику для паузы %s', async expectedAnswer => {
+    const text = 'Выведи товары и сколько купили'
+    const question = 'Учитывать только оплаченные заказы или все статусы?'
+    respond('/api/runs/r1', { ...run, status: 'needs_clarification', task_text: text, pause: {
+      id: 'short-answer', role: 'analyst', return_stage: 'analysis', expected_answer: expectedAnswer,
+      requirements_revision: 'dialogue-rev', specification_version: null,
+      questions: [{ id: 'status', question, reason: 'Неясно, какие заказы учитывать.' }],
+    } })
+    open('/projects/p1/builder?run=r1')
+    const answer = await screen.findByRole('textbox', { name: question })
+    const send = screen.getByRole('button', { name: 'Продолжить с уточнением' })
+    expect(send).toBeDisabled()
+    await userEvent.type(answer, 'только оплаченные')
+    expect(screen.getByLabelText('Описание обработки')).toHaveValue(text)
+    await userEvent.click(send)
+    await waitFor(() => expect(requests).toContainEqual({ path: '/api/runs/r1/clarify', method: 'POST',
+      body: { pause_id: 'short-answer', answers: { status: 'только оплаченные' } } }))
+  })
+
+  it('показывает сохранённый вопрос и ответ вместе с исходным запросом', async () => {
+    respond('/api/runs/r1', { ...run, requirements: { ...run.requirements,
+      clarification_answers: [{ question_id: 'status', question: 'Какие заказы учитывать?', answer: 'только оплаченные' }] } })
+    open('/projects/p1/builder?run=r1')
+    expect(await screen.findByText('Уточнения к задаче')).toBeInTheDocument()
+    expect(screen.getByText('Ваш ответ: только оплаченные')).toBeInTheDocument()
+    expect(screen.getByLabelText('Описание обработки')).toHaveValue(run.task_text)
+  })
+
+  it('объясняет обычную фразу и позволяет уточнить её до подтверждения', async () => {
+    const text = 'Выведи товары и сколько купили. Учитывай только оплаченные заказы.'
+    const description = 'Сложить значения поля «количество единиц». Отдельный итог для каждой группы: «товар».'
+    respond('/api/runs/r1', { ...run, mode: 'llm', llm_mode: 'deepseek', status: 'awaiting_confirmation',
+      task_text: text, requirements: { ...run.requirements,
+        requirements: [{ id: 'units', text: 'Показать каждый товар и общее количество купленных единиц.', evidence: text }] },
+      contract_review: { revision: 'f'.repeat(64), applicability: 'Выборка оплаченных заказов.',
+        rules: [{ kind: 'group', description, expression: 'SUM(order_items.quantity) BY product', requirement_ids: ['units'] }],
+        gaps: [], decision: null, binding_error: null } })
+    open('/projects/p1/builder?run=r1')
+    expect(await screen.findByText('Как аналитик понял задачу')).toBeInTheDocument()
+    expect(screen.getByText(`Группировка · ${description}`)).toBeInTheDocument()
+    const technical = screen.getByText('Технические параметры')
+    expect(technical.closest('details')).not.toHaveAttribute('open')
+    await userEvent.click(screen.getByRole('radio', { name: 'Подтверждаю параметры контракта' }))
+    const confirmButton = screen.getByRole('button', { name: /Подтвердить и построить DAG/ })
+    expect(confirmButton).toBeEnabled()
+    await userEvent.click(screen.getByRole('button', { name: 'Уточнить исходный запрос' }))
+    const input = screen.getByLabelText('Описание обработки')
+    expect(input).toHaveFocus()
+    expect(input).toHaveValue(text)
+    await userEvent.type(input, ' За последний месяц.')
+    await userEvent.click(screen.getByRole('radio', { name: 'Подтверждаю параметры контракта' }))
+    expect(confirmButton).toBeDisabled()
+    expect(screen.getByText(/Запрос изменён. Запустите новый анализ/)).toBeInTheDocument()
+    expect(requests.some(item => item.path === '/api/runs/r1/confirm' && item.method === 'POST')).toBe(false)
+  })
+
+  it('показывает выходные столбцы и повторы общего запроса перед подтверждением', async () => {
+    const text = 'Выведи товары из заказов со статусом paid, сохрани повторы.'
+    respond('/api/runs/r1', { ...run, mode: 'llm', llm_mode: 'deepseek', status: 'awaiting_confirmation',
+      task_text: text, requirements: { ...run.requirements,
+        requirements: [{ id: 'products', text, evidence: text }] },
+      contract_review: { revision: 'e'.repeat(64), applicability: 'Выборка товаров из оплаченных заказов.',
+        oracle: 'query_result', rules: [
+          { kind: 'filter', expression: "orders.status = 'paid'", requirement_ids: ['products'] },
+          { kind: 'select', expression: 'order_items.product AS product', requirement_ids: ['products'] },
+          { kind: 'distinct', expression: 'Повторы строк результата сохраняются', requirement_ids: ['products'] },
+        ], gaps: [], decision: null, binding_error: null } })
+    open('/projects/p1/builder?run=r1')
+    expect(await screen.findByText('Выходные столбцы · order_items.product AS product')).toBeInTheDocument()
+    expect(screen.getByText('Повторы · Повторы строк результата сохраняются')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Подтверждаю параметры контракта' })).not.toBeChecked()
+    expect(screen.getByRole('button', { name: /Подтвердить и построить DAG/ })).toBeDisabled()
+  })
+
+  it.each(['qwen', 'deepseek', 'hybrid'])('отправляет выбранный LLM-режим %s для нового запуска', async mode => {
+    respond('/api/capabilities', { ...capabilities, real_available: true, llm_available: true,
+      llm_modes: { qwen: true, deepseek: true, hybrid: true } })
+    open('/projects/p1/builder')
+    await userEvent.selectOptions(await screen.findByLabelText('Режим проектирования'), 'real')
+    await userEvent.selectOptions(await screen.findByLabelText('Модель для нового запуска'), mode)
+    await userEvent.click(screen.getByRole('button', { name: 'Начать проектирование' }))
+    await waitFor(() => expect(requests).toContainEqual({ path: '/api/projects/p1/runs', method: 'POST',
+      body: expect.objectContaining({ provider_mode: 'real', llm_mode: mode }) }))
+  })
+
+  it('восстанавливает выбранную модель сохранённого запуска', async () => {
+    respond('/api/capabilities', { ...capabilities, real_available: true, llm_available: true,
+      llm_modes: { qwen: true, deepseek: true, hybrid: true } })
+    respond('/api/runs/r1', { ...run, mode: 'llm', llm_mode: 'deepseek' })
+    open('/projects/p1/builder?run=r1')
+    await waitFor(() => expect(screen.getByLabelText('Модель для нового запуска')).toHaveValue('deepseek'))
+  })
+
+  it('показывает доступную Qwen при отсутствии настройки DeepSeek', async () => {
+    respond('/api/capabilities', { ...capabilities, real_available: true, llm_available: true,
+      llm_modes: { qwen: true, deepseek: false, hybrid: false } })
+    open('/projects/p1/builder')
+    await userEvent.selectOptions(await screen.findByLabelText('Режим проектирования'), 'real')
+    const selection = await screen.findByLabelText('Модель для нового запуска')
+    expect(selection).toHaveValue('qwen')
+    expect(within(selection).getByRole('option', { name: 'Только DeepSeek (не настроено)' })).toBeDisabled()
+    expect(within(selection).getByRole('option', { name: 'Qwen + DeepSeek (не настроено)' })).toBeDisabled()
+  })
+
   it('позволяет уточнить старый запуск без проверенного контракта', async () => {
     respond('/api/runs/r1', { ...run, status: 'verification_incomplete', run_version: 12,
       pause: { id: 'contract-pause', role: 'analyst', return_stage: 'analysis',
@@ -152,12 +316,17 @@ describe('рабочий интерфейс', () => {
       input_tokens: 42, output_tokens: 7, legacy: false,
     }
     respond('/api/runs/r1/llm-calls', [call, { ...call, id: '0123456789ac', agent: 'architect',
+      provider: 'deepseek', model: 'deepseek-flash', fallback_reason: 'transport_error',
+      cost_usd: '0.001', usage_estimated: true,
       user_payload: { text: 'Build a DAG' }, status: 'failed', response: null, error_code: 'model_timeout' }])
     open('/projects/p1/llm?run=r1')
     expect(await screen.findByText(/Посчитай количество заказов/)).toBeInTheDocument()
     expect(screen.getByText('<img src=x onerror="danger()">')).toBeInTheDocument()
     expect(document.querySelector('img[src="x"]')).toBeNull()
     expect(screen.getAllByText('Токены: 42 → 7').length).toBe(2)
+    expect(screen.getByText(/Переход на резервную модель: локальная модель недоступна/)).toBeInTheDocument()
+    expect(screen.getByText('Оценка стоимости: $0.001')).toBeInTheDocument()
+    expect(screen.getByText(/Расход зарезервирован/)).toBeInTheDocument()
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Фильтр по агенту' }), 'architect')
     expect(screen.queryByText(/Посчитай количество заказов/)).not.toBeInTheDocument()
     expect(screen.getByText(/Вызов завершился ошибкой: model_timeout/)).toBeInTheDocument()

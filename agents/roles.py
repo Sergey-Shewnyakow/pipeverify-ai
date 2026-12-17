@@ -16,7 +16,7 @@ from backend.spec_validation import SpecValidationError, recompute_operation_sch
 
 from .models import (
     AgentError, ArchitectureDecision, ArchitectureProposal, ConfirmedRequirements, ContractReview, RequirementsDraft,
-    RequirementsSpec,
+    RequirementsSpec, AnalystAnswer,
 )
 from .provider import CompletionRequest, MeteredProvider, ProviderError
 from .normalization import normalize_requirements, rule_candidates
@@ -147,15 +147,58 @@ class RequirementsAnalyst:
         self.provider = provider
 
     def analyze(self, request_id: str, text: str,
-                sources: list[Source]) -> RequirementsSpec:
+                sources: list[Source], *, clarification_answers: list[AnalystAnswer] | None = None) -> RequirementsSpec:
+        answers = [AnalystAnswer.model_validate(item) for item in (clarification_answers or [])]
         evidence_options = {
             f"quote_{index}": sentence.strip()
             for index, sentence in enumerate(re.split(r"(?<=[.!?])\s+", text.strip()), 1)
             if sentence.strip()
         }
+        evidence_options.update({f"answer_{index}": item.answer for index, item in enumerate(answers, 1)})
         system = (
             "You are the Requirements Analyst. Return only one JSON object with keys "
-            "requirements, clarifications and interpretations. Every requirement has id, text and evidence; "
+            "requirements, clarifications, interpretations and optional query. "
+            "When clarification_answers is present, interpret each short user answer in the context of its "
+            "associated question and the original task. Keep all earlier requirements unless the user explicitly "
+            "changes one. A question lists possibilities; only the user's answer establishes a business rule. "
+            "For example 'только оплаченные' answering which orders to include means status paid; it does not "
+            "replace a task about products and purchased units. Do not treat 'или' inside a question as a user OR "
+            "condition. Cite the original task with quote_N and user answers with answer_N from evidence_options; "
+            "question text is context, never user evidence. Ask again if an answer is still ambiguous. "
+            "For NEW selections, joins or aggregations, use the generic query object from the schema. "
+            "It describes the desired result, not an execution DAG. Use any validated source and column, "
+            "any explicitly requested status/value. Do not force a revenue formula or customer grouping onto a list request. "
+            "Users do not need SQL, function names or physical column names. Resolve everyday business words "
+            "to unambiguous fields in the validated schemas. 'выведи товары и сколько купили' means one row per "
+            "product with SUM of purchased unit quantity when the schema has an unambiguous product and quantity. "
+            "It does not mean COUNT of item rows or COUNT of orders. 'сколько заказов' means COUNT of orders; "
+            "'в среднем сколько единиц' means AVG of quantity. Never substitute one measure for another. "
+            "For such a query, requirement.text must propose the meaning in plain user-language, e.g. "
+            "'Показать каждый товар один раз и сложить количество купленных единиц по всем его позициям.' "
+            "Keep evidence as the original quote key; do not rewrite or replace the original task. "
+            "A proposed interpretation still needs human confirmation. If 'bought' leaves order-status inclusion "
+            "ambiguous and order status exists, ask a concrete business question such as 'Учитывать только "
+            "оплаченные заказы или все статусы?'. Do not silently add paid, a period, deduplication or other "
+            "business conditions. If multiple quantity fields or join paths could mean the requested measure, "
+            "offer concrete interpretations in a clarification; never ask the user to write SQL or name a function. "
+            "query.source is the base source id. Joins have source, how, left={source,column}, right_column. "
+            "Qualified refs {source,column} refer to source fields. Refs {source:null,column:alias} refer to an "
+            "earlier calculation, or an aggregate alias after grouping. Calculations precede filters; "
+            "filters apply AFTER joins and calculations; having applies AFTER aggregation. "
+            "columns=[{column:{source,column},alias}] defines the exact output fields. "
+            "distinct=true is for an explicitly unique list; false preserves each matching position. "
+            "Make this choice visible in the requirement text, or ask if it matters and is ambiguous. "
+            "Count rows with function=count,column=null. SUM/AVG need numeric column refs. "
+            "Empty group_by with aggregates produces an overall total. Group keys must be non-null. "
+            "Support only equality, numeric eq/gt/gte/lt/lte, inner/left joins, multiply/subtract, "
+            "SUM/COUNT/AVG, projection and distinct. Ask about unsupported sorting, limits, OR, windows, "
+            "discounts or missing data instead of silently omitting them. Include every user sentence "
+            "in requirements and preserve all conditions. Return interpretations=[] when query is used. "
+            "Example product list: query source=orders, join order_items on order_id, "
+            "filter orders.status eq paid, columns order_items.product AS product. "
+            "For the existing revenue, customer-average and stock-balance examples prefer the "
+            "domain interpretations below (average order value requires two aggregation levels). "
+            "Every requirement has id, text and evidence; "
             "evidence must be a key from evidence_options, such as quote_1. Trusted code "
             "replaces that key with the exact user-text sentence. Choose a sentence only "
             "when it directly supports the rule; otherwise ask a clarification. "
@@ -190,7 +233,10 @@ class RequirementsAnalyst:
                    "evidence_options": evidence_options,
                    "sources": [source.model_dump(mode="json") for source in sources],
                    "candidate_rules": rule_candidates(sources)}
-        attempts = 1 if self.provider.config.provider == "mock" else 2
+        if answers:
+            payload["clarification_answers"] = [item.model_dump(mode="json") for item in answers]
+        local_attempts = 1 if self.provider.config.provider == "mock" else 2
+        attempts = local_attempts + int(self.provider.config.fallback is not None)
         for attempt in range(attempts):
             response = self.provider.complete(CompletionRequest(
                 agent="analyst", system_prompt=system, user_payload=payload,
@@ -213,18 +259,30 @@ class RequirementsAnalyst:
                     requirements = expanded
                 result = RequirementsSpec(request_id=request_id, original_text=text,
                                           sources=sources, requirements=requirements,
-                                          clarifications=draft.clarifications)
+                                          clarifications=draft.clarifications, query=draft.query,
+                                          clarification_answers=answers)
                 if self.provider.config.provider != "mock" or draft.interpretations:
                     result = normalize_requirements(result, draft.interpretations)
                 return result
             except ValidationError as error:
+                if "analyst" in self.provider.stats.fallback_routes:
+                    raise
                 unquoted_evidence = any(
                     "evidence is not quoted from user text" in item["msg"]
                     for item in error.errors()
                 )
                 invalid_interpretation = any(item["loc"] and item["loc"][0] == "interpretations"
                                              for item in error.errors())
-                if attempt + 1 == attempts or not (unquoted_evidence or invalid_interpretation):
+                if attempt + 1 == attempts:
+                    raise
+                if attempt + 1 == local_attempts:
+                    if not self.provider.fallback_for("analyst", "invalid_requirements"):
+                        raise
+                    payload = {key: value for key, value in payload.items()
+                               if key not in {"previous_response", "validation_errors", "retry_instruction"}}
+                    continue
+                invalid_query = '"query"' in response.content
+                if not (unquoted_evidence or invalid_interpretation or invalid_query) and not self.provider.config.fallback:
                     raise
                 payload = {**payload, "validation_errors": validation_details(error),
                            "previous_response": response.content,
@@ -355,9 +413,29 @@ class PipelineArchitect:
         payload = {"confirmed_requirements": confirmed.specification.model_dump(mode="json")}
         if review and review.decision and review.decision.accept:
             payload["approved_contract"] = review.model_dump(mode="json", include={"oracle", "rules", "applicability", "parameters"})
+        if confirmed.specification.query is not None:
+            from backend.query_planning import build_query_pipeline
+            query_pipeline = build_query_pipeline(confirmed.specification.query, confirmed.specification.sources,
+                [Requirement(id=r.id, text=r.text) for r in confirmed.specification.requirements])
+            payload["draft_plan"] = {"operations": [op.model_dump(mode="json", exclude={"output_schema"})
+                                                    for op in query_pipeline.operations],
+                                     "target_operation_id": query_pipeline.result,
+                                     "decisions": [{"decision": "Execute the approved declarative query",
+                                        "rationale": "Filters, joins and output semantics are confirmed",
+                                        "requirement_ids": [r.id for r in confirmed.specification.requirements]}]}
+            system = ("You are the Pipeline Architect. Return only one JSON object matching the schema. "
+                "The draft_plan has been deterministically lowered from the user-approved query and validated metadata. "
+                "Return its complete operations and target_operation_id, with one short attributed decision. "
+                "Preserve the qualified-column bindings via project operations. project.columns items have "
+                "column and alias. distinct removes duplicate full rows. Empty aggregate.by means a global aggregate. "
+                "Use the approved filters, join keys, outputs and duplicate semantics. "
+                "Do not add SQL, contracts, schemas, source objects or a verification verdict. Schema: "
+                + json.dumps(_ArchitecturePlan.model_json_schema(), ensure_ascii=False, separators=(",", ":")))
         initial_payload = dict(payload)
         errors: list[AgentError] = []
-        for attempt in range(self.max_repair_attempts + 1):
+        local_attempts = self.max_repair_attempts + 1
+        attempts = local_attempts + int(self.provider.config.fallback is not None)
+        for attempt in range(attempts):
             try:
                 response = self.provider.complete(CompletionRequest(
                     agent="architect", system_prompt=system, user_payload=payload,
@@ -391,6 +469,11 @@ class PipelineArchitect:
                 issue = AgentError(agent="architect", code="invalid_pipeline_spec",
                                    message=str(error))
             errors.append(issue)
+            if "architect" in self.provider.stats.fallback_routes:
+                break
+            if attempt + 1 == local_attempts and self.provider.fallback_for("architect", issue.code):
+                payload = dict(initial_payload)
+                continue
             if attempt < self.max_repair_attempts:
                 payload = {**initial_payload, "previous_response": response.content,
                            "validation_errors": [item.model_dump(mode="json") for item in errors],

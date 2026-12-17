@@ -33,7 +33,7 @@ class RecordingProvider(ScriptedMockProvider):
 def test_compact_schema_describes_core_operation_fields():
     schema = _ArchitecturePlan.model_json_schema()
     variants = schema["properties"]["operations"]["items"]["discriminator"]["mapping"]
-    assert set(variants) == {"read", "select", "filter", "compare", "join", "calculate", "aggregate", "cast"}
+    assert set(variants) == {"read", "select", "project", "distinct", "filter", "compare", "join", "calculate", "aggregate", "cast"}
     join = schema["$defs"]["JoinPlan"]
     assert set(join["required"]) >= {"id", "inputs", "how", "left_on", "right_on"}
     assert join["properties"]["left_on"]["pattern"]

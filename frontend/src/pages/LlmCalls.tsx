@@ -9,12 +9,23 @@ import { useWorkspaceRun } from '../useWorkspace'
 import './llm-calls.css'
 
 const roles: Record<string, string> = {
-  analyst: 'Requirements Analyst', architect: 'Pipeline Architect',
-  developer: 'Pipeline Developer', verifier: 'Verification Agent',
+  analyst: 'Аналитик задач', architect: 'Проектировщик',
+  developer: 'Разработчик', verifier: 'Помощник по исправлениям',
 }
 const statuses = {
   pending: 'Ожидаем ответ', completed: 'Ответ получен',
   failed: 'Ошибка вызова', interrupted: 'Вызов прерван',
+}
+const fallbackReasons: Record<string, string> = {
+  transport_error: 'локальная модель недоступна или превышено время ожидания',
+  api_error: 'временная ошибка основного сервиса',
+  invalid_provider_response: 'основная модель вернула некорректный ответ',
+  incomplete_response: 'ответ основной модели оборван',
+  invalid_requirements: 'не удалось получить требования нужной структуры',
+  invalid_pipeline_spec: 'план основной модели не прошёл проверку',
+  invalid_json: 'основная модель вернула некорректный JSON',
+  invalid_structured_response: 'ответ основной модели не прошёл проверку структуры',
+  local_repair_did_not_pass: 'предыдущее исправление не устранило нарушение',
 }
 
 function Message({ title, text }: { title: string; text: string }) {
@@ -51,13 +62,13 @@ export default function LlmCalls() {
         text="Создайте задачу или выберите существующий запуск."
         action={<Link to={`/projects/${projectId}/builder`} className="button button-primary">Открыть конструктор</Link>} />
         : <>
-          {workspace.run.data && workspace.run.data.mode !== 'llm' && <p className="context-note">Учебный mock: здесь показаны запросы и ответы шаблонного провайдера. Для работы с моделью выберите «Реальная LLM» в конструкторе.</p>}
+          {workspace.run.data && workspace.run.data.mode !== 'llm' && <p className="context-note">Учебный режим: здесь показаны запросы и ответы по готовым шаблонам. Для работы с моделью выберите «Реальная LLM» в конструкторе.</p>}
           <div className="llm-toolbar surface-card">
             <label>Агент<select className="input" aria-label="Фильтр по агенту" value={role} onChange={event => setRole(event.target.value)}>
               <option value="all">Все агенты</option>{Object.entries(roles).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
             </select></label>
-            <span>Вызовов: {calls.data?.length || 0} · {live ? 'Обновляется автоматически' : 'История запуска'}</span>
-            <button className="button button-secondary" disabled={calls.isFetching} onClick={() => calls.refetch()}><RefreshCw size={15} />Обновить</button>
+            <span role="status" aria-live="polite">Вызовов: {calls.data?.length || 0} · {live ? 'Обновляется автоматически' : 'История запуска'}</span>
+            <button className="button button-secondary" disabled={calls.isFetching} onClick={() => calls.refetch()}><RefreshCw size={15} className={calls.isFetching ? 'spin' : undefined} />Обновить</button>
           </div>
           {calls.isPending ? <LoadingState /> : calls.isError ? <ErrorState error={calls.error} onRetry={() => calls.refetch()} />
             : !selected.length ? <EmptyState icon={<MessageSquare size={28} />} title={role === 'all' ? 'Сообщений пока нет' : 'У этого агента нет вызовов'}
@@ -69,7 +80,10 @@ export default function LlmCalls() {
                 <div className="llm-call-meta"><code>Вызов {call.id}</code>
                   {call.duration_ms != null && <span>{(call.duration_ms / 1000).toFixed(1)} с</span>}
                   {(call.input_tokens != null || call.output_tokens != null) && <span>Токены: {call.input_tokens ?? '—'} → {call.output_tokens ?? '—'}</span>}
+                  {call.cost_usd != null && <span>Оценка стоимости: ${call.cost_usd}</span>}
+                  {call.usage_estimated && <span>Расход зарезервирован: сервис не сообщил полную статистику</span>}
                 </div>
+                {call.fallback_reason && <p className="context-note">Переход на резервную модель: {fallbackReasons[call.fallback_reason] || call.fallback_reason}.</p>}
                 <details className="llm-system"><summary>Системная инструкция</summary><Message title="Инструкция модели" text={call.system_prompt} /></details>
                 <div className="llm-pair">
                   <Message title="Отправленное сообщение" text={typeof call.user_payload === 'string' ? call.user_payload : JSON.stringify(call.user_payload, null, 2)} />

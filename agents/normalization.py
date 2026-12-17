@@ -110,6 +110,26 @@ def _guard_text(text: str, selection: RuleInterpretation | None) -> str:
 
 def normalize_requirements(spec: RequirementsSpec,
                            interpretations: list[RuleInterpretation]) -> RequirementsSpec:
+    if spec.query is None and spec.clarifications and not interpretations:
+        # A question-only generic draft is not a request for a legacy domain template.
+        # Reanalysis after the answer must supply a validated, reviewable interpretation.
+        return spec
+    if spec.query is not None:
+        # Query semantics are typed and reviewed as a whole; no domain template is substituted.
+        guard_text = re.sub(r"'[^']*'|\"[^\"]*\"", "", "\n".join(spec.user_statements()))
+        unsupported = re.search(r"\b(?:order\s+by|limit|top\s+\d|or|rank|window)\b|"
+            r"(?:отсортир|сортиров|первые\s+\d|последние\s+\d|\bили\b|за\s+последн|оконн)",
+            guard_text, re.IGNORECASE)
+        if unsupported and not spec.clarifications:
+            identifier = "clarify_query_capability"
+            used = {r.id for r in spec.requirements}
+            while identifier in used:
+                identifier += "_question"
+            return spec.model_copy(update={"clarifications": [Clarification(id=identifier,
+                question=f"Как обработать условие «{unsupported[0]}»?",
+                reason="Сортировка, лимиты, OR и оконные операции пока не входят в язык выборок. "
+                       "Уточните условие или явно исключите его из задания.")]})
+        return spec
     candidates = rule_candidates(spec.sources)
     original_review = prepare_review(spec)
     # Existing known clauses remain byte-equivalent. Older recorded responses need
@@ -181,16 +201,21 @@ def normalize_requirements(spec: RequirementsSpec,
                 text=canonical, evidence=citations[key]))
 
     # An analyst must not silently omit a sentence from the user's task.
-    quotes = [sentence.strip() for sentence in re.split(r"(?<=[.!?])\s+", spec.original_text.strip()) if sentence.strip()]
+    quotes = [sentence.strip() for statement in spec.user_statements()
+              for sentence in re.split(r"(?<=[.!?])\s+", statement.strip()) if sentence.strip()]
     for index, quote in enumerate(quotes):
         if not any(item.evidence in quote for item in spec.requirements) and not spec.clarifications:
             ask("uncovered_" + str(index), f"Как учитывать условие: «{quote}»?",
                 "Этот фрагмент задания не отражён в предложенных правилах.")
     normalized = RequirementsSpec(request_id=spec.request_id, original_text=spec.original_text,
-                                  sources=spec.sources, requirements=requirements, clarifications=questions)
+                                  sources=spec.sources, requirements=requirements, clarifications=questions,
+                                  clarification_answers=spec.clarification_answers)
     review = prepare_review(normalized)
     if review.gaps and not questions:
-        ask("contract", "Уточните правила фильтрации, формулу и группировку результата.",
+        question = ("Для запрошенного результата пока нет независимой проверки. Выберите поддерживаемый тип задачи."
+                    if review.oracle is None else
+                    "Уточните правила фильтрации, формулу и группировку результата.")
+        ask("contract", question,
             " ".join(review.gaps))
         normalized = normalized.model_copy(update={"clarifications": questions})
     return normalized

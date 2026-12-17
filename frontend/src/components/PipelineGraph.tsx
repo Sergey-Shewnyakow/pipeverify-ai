@@ -11,7 +11,15 @@ type TaskNodeType = Node<TaskNodeData, 'task'>
 const iconByKind = {
   source: Database, read: Database, select: Table2, filter: Filter, compare: Filter,
   join: GitMerge, calculate: Calculator, aggregate: Sigma, cast: Braces,
+  project: Table2, distinct: Layers3,
 } as const
+
+const operationLabels: Record<string, string> = {
+  source: 'CSV источник', read: 'Чтение данных', select: 'Выбор столбцов',
+  filter: 'Отбор строк', compare: 'Сравнение с порогом', join: 'Связь таблиц',
+  calculate: 'Вычисление', aggregate: 'Группировка', cast: 'Изменение типа',
+  project: 'Столбцы результата', distinct: 'Уникальные строки',
+}
 
 function TaskNode({ data, selected }: NodeProps<TaskNodeType>) {
   const Icon = iconByKind[data.kind as keyof typeof iconByKind] || Layers3
@@ -19,7 +27,7 @@ function TaskNode({ data, selected }: NodeProps<TaskNodeType>) {
     <Handle type="target" position={Position.Left} className="flow-handle" />
     <div className="flow-node-icon"><Icon size={17} /></div>
     <div className="flow-node-text">
-      <span className="flow-node-kind">{data.kind === 'source' ? 'CSV источник' : data.kind}{data.isTarget ? ' · результат' : ''}</span>
+      <span className="flow-node-kind">{operationLabels[data.kind] || data.kind}{data.isTarget ? ' · результат' : ''}</span>
       <strong title={data.label}>{data.label}</strong>
       <small>{data.subtitle}</small>
     </div>
@@ -74,7 +82,7 @@ export function PipelineGraph({ spec, report, selectedNode, onSelect }: {
 }) {
   const graph = useMemo(() => buildGraph(spec, report), [spec, report])
   const nodes = useMemo(() => graph.nodes.map(node => ({ ...node, selected: node.id === selectedNode })), [graph.nodes, selectedNode])
-  return <div className="pipeline-canvas" role="region" aria-label="Граф конвейера">
+  return <><div className="pipeline-canvas" role="region" aria-label="Граф конвейера">
     <div className="canvas-label"><WandSparkles size={14} /> Логический DAG <span>{spec.operations.length} операций</span></div>
     <ReactFlow nodes={nodes} edges={graph.edges} nodeTypes={nodeTypes}
       fitView fitViewOptions={{ padding: 0.2 }} minZoom={0.35} maxZoom={1.35}
@@ -83,5 +91,7 @@ export function PipelineGraph({ spec, report, selectedNode, onSelect }: {
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
       <Controls showInteractive={false} />
     </ReactFlow>
-  </div>
+    </div>
+    {onSelect && <details className="graph-step-picker"><summary>Выбрать шаг из списка</summary><div>{graph.nodes.map(node => <button key={node.id} className="button button-secondary button-small" aria-pressed={node.id === selectedNode} onClick={() => onSelect(node.id)}>{operationLabels[node.data.kind] || node.data.kind} · {node.id}</button>)}</div></details>}
+  </>
 }

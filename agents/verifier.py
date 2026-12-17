@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pydantic import ValidationError
 
 from backend.models import (
     Compare, CrossStageContract, CustomerMetricRelation, Derive, Filter, Group, Join, PipelineSpec,
@@ -19,6 +20,8 @@ from .models import (
     SetOrderGrainRepair,
 )
 from .provider import CompletionRequest, MeteredProvider
+from .models import RebuildQueryRepair
+from backend.models import QueryRelation
 
 
 class RepairRejected(ValueError):
@@ -42,6 +45,8 @@ class VerificationAgent:
                 ("paid_filter", "join_keys", "group_keys", "sign", "categories",
                  "line_amount", "aggregate_flow", "result_threshold", "order_grain")
             }
+            if contract and isinstance(contract.relation, QueryRelation) and check.id == contract.id:
+                actionable = True
             if (check.status == "violation" and contract and
                     contract.provenance.confirmed and actionable):
                 eligible.append(check)
@@ -62,7 +67,9 @@ class VerificationAgent:
                 "result_threshold": ("If relation.threshold is null, remove the unrequested terminal comparison "
                                      "using remove_result_threshold. Otherwise restore the confirmed numeric "
                                      "comparison after customer aggregation, or insert it if missing."),
-            }[check.id.rsplit(":", 1)[-1]],
+                "query_result": "Rebuild the operation DAG from the unchanged, user-confirmed query using rebuild_query.",
+            }["query_result" if isinstance(contracts[check.contract_id].relation, QueryRelation)
+              else check.id.rsplit(":", 1)[-1]],
             "contract_id": check.contract_id, "task_ids": check.task_ids,
             "requirement_ids": check.requirement_ids,
         } for check in eligible]
@@ -71,10 +78,13 @@ class VerificationAgent:
             "group_keys": ["set_group_key"], "sign": ["set_subtract_order"],
             "categories": ["set_filter_value"], "line_amount": ["set_multiply"],
             "aggregate_flow": ["set_aggregate"], "order_grain": ["set_order_grain"],
+            "query_result": ["rebuild_query"],
         }
         allowed_patches = set()
         for check in eligible:
             suffix = check.id.rsplit(":", 1)[-1]
+            if isinstance(contracts[check.contract_id].relation, QueryRelation):
+                suffix = "query_result"
             if suffix == "result_threshold":
                 relation = contracts[check.contract_id].relation
                 allowed_patches.update(["remove_result_threshold"] if relation.threshold is None else
@@ -92,7 +102,9 @@ class VerificationAgent:
         if clarification:
             payload["clarification_answers"] = clarification
         schema = json.dumps(RepairProposal.model_json_schema(), ensure_ascii=False)
-        response = self.provider.complete(CompletionRequest(
+        if repair_number > 1:
+            self.provider.fallback_for("verifier", "local_repair_did_not_pass")
+        request = CompletionRequest(
             agent="verifier",
             system_prompt=("You are a diagnostic assistant. Return only JSON matching this schema. "
                            "Propose only an operation-level patch justified by a confirmed contract. "
@@ -103,19 +115,23 @@ class VerificationAgent:
                            "Do not claim success. "
                            "Schema: " + schema),
             user_payload=payload,
-        ))
-        proposal = RepairProposal.model_validate_json(response.content)
-        allowed = {item.id for item in confirmed.specification.requirements}
-        if not set(proposal.requirement_ids) <= allowed:
-            raise RepairRejected("proposal references an unconfirmed requirement")
-        if not any(check.id == proposal.based_on_check_id for check in eligible):
-            raise RepairRejected("proposal is not based on an eligible violation")
-        if proposal.patch:
-            if proposal.patch.kind not in allowed_patches:
-                raise RepairRejected("patch kind is not actionable for the current diagnosis")
-            # The pure transformation validates the complete candidate without changing the saved version.
-            apply_repair(specification, confirmed, report, proposal, repair_number)
-        return proposal
+        )
+
+        def validate(content):
+            proposal = RepairProposal.model_validate_json(content)
+            allowed = {item.id for item in confirmed.specification.requirements}
+            if not set(proposal.requirement_ids) <= allowed:
+                raise RepairRejected("proposal references an unconfirmed requirement")
+            if not any(check.id == proposal.based_on_check_id for check in eligible):
+                raise RepairRejected("proposal is not based on an eligible violation")
+            if proposal.patch:
+                if proposal.patch.kind not in allowed_patches:
+                    raise RepairRejected("patch kind is not actionable for the current diagnosis")
+                # The pure transformation validates the candidate without changing the saved version.
+                apply_repair(specification, confirmed, report, proposal, repair_number)
+            return proposal
+
+        return self.provider.complete_validated(request, validate, errors=(ValidationError, RepairRejected))
 
 
 def apply_repair(specification: PipelineSpec, confirmed: ConfirmedRequirements,
@@ -139,6 +155,18 @@ def apply_repair(specification: PipelineSpec, confirmed: ConfirmedRequirements,
         raise RepairRejected("clarification is required; no patch can be applied")
     if patch.requirement_id not in proposal.requirement_ids:
         raise RepairRejected("patch requirement is not listed in proposal evidence")
+
+    if isinstance(patch, RebuildQueryRepair):
+        if not isinstance(contract.relation, QueryRelation) or check.id != contract.id:
+            raise RepairRejected("query rebuild requires a confirmed query-result violation")
+        from backend.query_planning import build_query_pipeline
+        rebuilt = build_query_pipeline(contract.relation, specification.sources, specification.requirements,
+            pipeline_id=specification.id, result_id=specification.result, target_id=specification.target.id)
+        candidate = PipelineSpec.model_validate(specification.model_dump(mode="python") |
+            {"operations": rebuilt.operations, "dependencies": []})
+        if candidate.contracts != specification.contracts or candidate.target != specification.target:
+            raise RepairRejected("query rebuild must preserve all contracts and the target")
+        return candidate
 
     operations = list(specification.operations)
     by_id = {operation.id: operation for operation in operations}

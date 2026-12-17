@@ -5,8 +5,8 @@ export function DataTable({ rows, columns, empty = 'Нет строк для о�
 }) {
   const keys = columns || (rows[0] ? Object.keys(rows[0]) : [])
   if (!rows.length) return <div className="table-empty">{empty}</div>
-  return <div className="table-scroll"><table className="data-table">
-    <thead><tr><th className="row-number">#</th>{keys.map(key => <th key={key}>{key}</th>)}</tr></thead>
+  return <div className="table-scroll" role="region" aria-label="Таблица данных, прокручивается по горизонтали" tabIndex={0}><table className="data-table">
+    <thead><tr><th scope="col" className="row-number">#</th>{keys.map(key => <th scope="col" key={key}>{key}</th>)}</tr></thead>
     <tbody>{rows.map((row, index) => <tr key={index}>
       <td className="row-number">{String(index + 1).padStart(2, '0')}</td>
       {keys.map(key => <td key={key}>{formatCell(row[key])}</td>)}

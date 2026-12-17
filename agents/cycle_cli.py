@@ -118,7 +118,7 @@ def _execute(args, parser, journal):
             record["fault"] = args.inject_fault or saved["fault"]
     if (config.provider, config.model) != (record["provider"], record["model"]):
         parser.error("restore the original provider and model for this run")
-    config = ProviderConfig.model_validate(config.model_dump() | record["limits"])
+    config = config.restore_settings(record["limits"])
 
     def persist():
         with journal:

@@ -1,4 +1,4 @@
-import type { ClarificationReply, ContractDecision, LlmCall } from './types'
+import type { ClarificationReply, ContractDecision, LlmCall, LlmMode } from './types'
 import type { AgentActivityEvent, AirflowExport, Capabilities, DashboardData, DatabaseConnection, DatabaseRevenueResult, DatabaseTablePreview, OrchestrationResult, PipelineSpec, Project, RunSummary, SourceItem, SourcePreview, StockDemo, VerificationReport } from './types'
 
 export class ApiError extends Error {
@@ -37,6 +37,13 @@ export const api = {
   projects: () => request<Project[]>('/projects'),
   project: (id: string) => request<Project>(`/projects/${id}`),
   createProject: (name: string) => request<Project>('/projects', { method: 'POST', ...jsonBody({ name }) }),
+  deletionPreview: (projectId: string, sourceId?: string) => request<{
+    name: string; source_count: number; run_count: number; blocked: boolean; token: string;
+  }>(`/projects/${projectId}${sourceId ? `/sources/${encodeURIComponent(sourceId)}` : ''}/deletion`),
+  deleteData: (projectId: string, token: string, sourceId?: string) => request<{
+    deleted: boolean; deleted_run_ids: string[]; cleanup_pending: boolean;
+  }>(`/projects/${projectId}${sourceId ? `/sources/${encodeURIComponent(sourceId)}` : ''}`,
+    { method: 'DELETE', ...jsonBody({ token }) }),
   sources: (projectId: string) => request<SourceItem[]>(`/projects/${projectId}/sources`),
   demoSources: (projectId: string) => request<SourceItem[]>(`/projects/${projectId}/demo-sources`, { method: 'POST' }),
   uploadCsv: (projectId: string, file: File) => request<SourceItem>(
@@ -80,8 +87,9 @@ export const api = {
     `/api/projects/${projectId}/airflow/exports/${exportId}/dag.py`,
   projectRuns: (projectId: string) => request<RunSummary[]>(`/projects/${projectId}/runs`),
   startRun: (projectId: string, task_text: string, source_ids: string[], demo_fault: string | null,
-    max_repair_attempts: number, provider_mode: 'mock' | 'real' = 'mock', defer_verification = true) =>
-    request<RunSummary>(`/projects/${projectId}/runs`, { method: 'POST', ...jsonBody({ task_text, source_ids, demo_fault, max_repair_attempts, provider_mode, defer_verification }) }),
+    max_repair_attempts: number, provider_mode: 'mock' | 'real' = 'mock', defer_verification = true,
+    llm_mode?: LlmMode) =>
+    request<RunSummary>(`/projects/${projectId}/runs`, { method: 'POST', ...jsonBody({ task_text, source_ids, demo_fault, max_repair_attempts, provider_mode, defer_verification, ...(provider_mode === 'real' ? { llm_mode } : {}) }) }),
   confirmRun: (id: string, decision: ContractDecision, version?: number) => runCommand(id, 'confirm', version, decision),
   clarifyRun: (id: string, reply: ClarificationReply, version?: number) => runCommand(id, 'clarify', version, reply),
   verifyRun: (id: string, version?: number) => runCommand(id, 'verify', version),

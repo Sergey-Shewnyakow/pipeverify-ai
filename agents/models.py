@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from backend.models import CustomerMetricRelation, PipelineSpec, Requirement, ResultThreshold, RevenueRelation, Source, StockRelation
+from backend.models import CustomerMetricRelation, PipelineSpec, Requirement, ResultThreshold, RevenueRelation, Source, StockRelation, QueryRelation
 from backend.verification import VerificationReport
 
 
@@ -26,6 +27,12 @@ class Clarification(StrictAgentModel):
     id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     question: str = Field(min_length=1)
     reason: str = Field(min_length=1)
+
+
+class AnalystAnswer(StrictAgentModel):
+    question_id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    answer: str = Field(min_length=1, max_length=2000)
 
 
 BusinessRuleId = Literal["paid_only", "line_value", "customer_total", "order_join",
@@ -50,6 +57,7 @@ class RequirementsDraft(StrictAgentModel):
     requirements: list[ExtractedRequirement]
     clarifications: list[Clarification]
     interpretations: list[RuleInterpretation] = Field(default_factory=list)
+    query: QueryRelation | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RequirementsSpec(StrictAgentModel):
@@ -58,6 +66,12 @@ class RequirementsSpec(StrictAgentModel):
     sources: list[Source] = Field(min_length=1)
     requirements: list[ExtractedRequirement]
     clarifications: list[Clarification]
+    query: QueryRelation | None = Field(default=None, exclude_if=lambda value: value is None)
+    clarification_answers: list[AnalystAnswer] = Field(default_factory=list, max_length=30,
+        exclude_if=lambda value: not value)
+
+    def user_statements(self) -> list[str]:
+        return [self.original_text, *[item.answer for item in self.clarification_answers]]
 
     @model_validator(mode="after")
     def evidence_and_ids(self) -> RequirementsSpec:
@@ -67,18 +81,28 @@ class RequirementsSpec(StrictAgentModel):
         if not ids:
             raise ValueError("at least one requirement or clarification is needed")
         for item in self.requirements:
-            if item.evidence not in self.original_text:
+            if not any(item.evidence in statement for statement in self.user_statements()):
                 raise ValueError(f"{item.id}: evidence is not quoted from user text")
         source_ids = [source.id for source in self.sources]
         if len(source_ids) != len(set(source_ids)):
             raise ValueError("duplicate source ID")
+        if self.query is not None:
+            from backend.query_semantics import validate_query
+            validate_query(self.query, self.sources)
+            if not self.clarifications:
+                sentences = [s.strip() for statement in self.user_statements()
+                             for s in re.split(r"(?<=[.!?])\s+", statement) if s.strip()]
+                if any(not any(r.evidence in sentence or sentence in r.evidence for r in self.requirements)
+                       for sentence in sentences):
+                    raise ValueError("query requirements omit a sentence of the user's task")
         return self
 
 
 class ReviewRule(StrictAgentModel):
-    kind: Literal["filter", "join", "formula", "group"]
+    kind: Literal["filter", "join", "formula", "group", "select", "distinct"]
     expression: str
     requirement_ids: list[str]
+    description: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ContractDecision(StrictAgentModel):
@@ -88,8 +112,8 @@ class ContractDecision(StrictAgentModel):
 
 class ContractReview(StrictAgentModel):
     revision: str
-    oracle: Literal["paid_revenue", "stock_balance", "customer_metric"] | None
-    parameters: CustomerMetricRelation | RevenueRelation | StockRelation | None
+    oracle: Literal["paid_revenue", "stock_balance", "customer_metric", "query_result"] | None
+    parameters: CustomerMetricRelation | RevenueRelation | StockRelation | QueryRelation | None
     rules: list[ReviewRule]
     applicability: str
     gaps: list[str]
@@ -152,6 +176,9 @@ class TraceEvent(StrictAgentModel):
 class ProviderCall(StrictAgentModel):
     agent: str
     model: str
+    provider: str | None = None
+    fallback_reason: str | None = None
+    usage_estimated: bool = False
     duration_ms: float = Field(ge=0)
     prompt_tokens: int | None = Field(default=None, ge=0)
     completion_tokens: int | None = Field(default=None, ge=0)
@@ -168,6 +195,7 @@ class ProviderStats(StrictAgentModel):
     completion_tokens: int = 0
     cost_usd: Decimal | None = Field(default=None, ge=0)
     calls: list[ProviderCall] = Field(default_factory=list)
+    fallback_routes: dict[str, str] = Field(default_factory=dict)
 
 
 class AgentRun(StrictAgentModel):
@@ -257,11 +285,16 @@ class SetOrderGrainRepair(StrictAgentModel):
     column: str | None = None
 
 
+class RebuildQueryRepair(StrictAgentModel):
+    kind: Literal["rebuild_query"]
+    requirement_id: str
+
+
 RepairPatch = Annotated[
     InsertFilterRepair | SetJoinKeyRepair | SetGroupKeyRepair |
     SetSubtractOrderRepair | SetFilterValueRepair | SetMultiplyRepair |
     SetAggregateRepair | SetResultThresholdRepair | InsertResultThresholdRepair | RemoveResultThresholdRepair |
-    SetOrderGrainRepair,
+    SetOrderGrainRepair | RebuildQueryRepair,
     Field(discriminator="kind"),
 ]
 

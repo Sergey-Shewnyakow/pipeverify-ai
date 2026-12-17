@@ -99,7 +99,7 @@ def _schema_check(node_id: str, schema: Schema, table: TableSnapshot) -> Verific
 class VerificationEngine:
     """Runs static and dynamic checks without model calls or generated code."""
 
-    revision = "customer-metrics-v3"
+    revision = "generic-queries-v1"
 
     def verify(self, specification: PipelineSpec | dict | str | bytes,
                data_dir: Path, timeout_seconds: float = 10.0, *,
@@ -218,7 +218,11 @@ class VerificationEngine:
                     checks.append(self._contract_status(contract, "not_executed",
                                                         "source grain violation invalidates oracle"))
                 else:
-                    if isinstance(contract.relation, CustomerMetricRelation):
+                    from .models import QueryRelation
+                    if isinstance(contract.relation, QueryRelation):
+                        from .query_semantics import query_result_check
+                        checks.append(query_result_check(spec, contract, sources, target_rows))
+                    elif isinstance(contract.relation, CustomerMetricRelation):
                         checks.extend(customer_metric_checks(spec, contract, sources, target_rows))
                     elif isinstance(contract.relation, StockRelation):
                         checks.append(stock_balance_check(contract, sources, target_rows))

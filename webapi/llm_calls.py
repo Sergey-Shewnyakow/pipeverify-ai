@@ -129,8 +129,9 @@ def read_calls(data_root: Path, run_id: str, *, active: bool) -> list[dict]:
             except (OSError, UnicodeError, json.JSONDecodeError):
                 continue  # An incomplete write must not break monitoring of other calls.
     result = []
-    fields = {"id", "agent", "provider", "model", "started_at", "finished_at", "status", "system_prompt",
-              "user_payload", "response", "error_code", "duration_ms", "input_tokens", "output_tokens", "legacy"}
+    fields = {"id", "agent", "provider", "model", "fallback_reason", "started_at", "finished_at", "status", "system_prompt",
+              "user_payload", "response", "error_code", "duration_ms", "input_tokens", "output_tokens", "legacy",
+              "cost_usd", "usage_estimated"}
     for call in calls.values():
         call = redact({key: value for key, value in call.items() if key in fields})
         if call.get("status") == "pending" and not active:

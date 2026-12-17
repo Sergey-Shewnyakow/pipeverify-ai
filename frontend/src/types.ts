@@ -2,6 +2,8 @@ export type CheckStatus = 'passed' | 'violation' | 'not_applicable' | 'not_execu
 
 export interface LlmCall {
   id: string; agent: string; provider: string | null; model: string | null;
+  fallback_reason?: string | null;
+  cost_usd?: string | null; usage_estimated?: boolean;
   started_at: string; finished_at: string | null;
   status: 'pending' | 'completed' | 'failed' | 'interrupted';
   system_prompt: string; user_payload: unknown; response: string | null;
@@ -75,6 +77,7 @@ export interface ClarificationReply {
 export interface RequirementsSpec {
   request_id: string; original_text: string; sources: DataSource[];
   requirements: Requirement[]; clarifications: Clarification[]
+  clarification_answers?: { question_id: string; question: string; answer: string }[]
 }
 export interface Operation {
   id: string; kind: string; inputs: string[]; output_schema: DataSchema;
@@ -142,12 +145,15 @@ export interface ContractDecision {
 export interface ContractReview {
   revision: string
   applicability: string
-  rules: { kind: 'filter' | 'join' | 'formula' | 'group'; expression: string; requirement_ids: string[] }[]
+  rules: { kind: 'filter' | 'join' | 'formula' | 'group' | 'select' | 'distinct'; expression: string; requirement_ids: string[]; description?: string | null }[]
   gaps: string[]
   decision: ContractDecision | null
   binding_error: string | null
 }
+export type LlmMode = 'qwen' | 'deepseek' | 'hybrid'
+
 export interface RunSummary {
+  llm_mode?: LlmMode | null
   run_version?: number
   can_resume?: boolean
   remaining_budget?: { repairs: number; requests: number | null; tokens: number | null; seconds: number | null; cost_usd: string | null }
@@ -165,7 +171,9 @@ export interface RunSummary {
   defer_verification?: boolean
 }
 export interface Capabilities {
+  llm_modes?: Record<LlmMode, boolean>;
   provider: string; llm_available: boolean; demo_available: boolean;
+  fallback_available?: boolean;
   real_available?: boolean; demo_text: string; stock_text?: string;
   max_upload_bytes: number; supported_operations: string[]
 }

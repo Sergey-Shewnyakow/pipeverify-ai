@@ -179,6 +179,7 @@ def test_cancelled_work_cannot_publish_late_success(tmp_path: Path, monkeypatch)
 
 
 def test_real_mode_requires_configuration_and_mock_remains_available(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     with TestClient(create_app(tmp_path)) as client:
         project_id = client.post("/api/projects", json={"name": "Provider modes"}).json()["id"]

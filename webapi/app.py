@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, Lock
 from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
@@ -38,6 +38,7 @@ from backend.verification_engine import VerificationEngine
 
 from .ingest import UploadError, inspect_csv
 from .storage import Store
+from .deletion import DeletionError, delete_owned, preview_deletion
 from .agent_traces import AgentTraceWriter, TracedProvider
 from .connectors import (ConnectionInput, make_connector, public_connection,
                          PostgreSQLConnector, ClickHouseConnector)
@@ -62,11 +63,16 @@ class ProjectCreate(BaseModel):
         return value
 
 
+class DeleteConfirmation(BaseModel):
+    token: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class RunCreate(BaseModel):
     task_text: str = Field(min_length=1, max_length=2000)
     source_ids: list[str] = Field(min_length=1, max_length=5)
     demo_fault: str | None = None
     provider_mode: Literal["auto", "mock", "real"] = "auto"
+    llm_mode: Literal["qwen", "deepseek", "hybrid"] | None = None
     defer_verification: bool = False
     max_repair_attempts: int = Field(default=3, ge=0, le=3)
 
@@ -145,6 +151,7 @@ def _public_run(row: dict) -> dict:
         "project_name": row.get("project_name"), "task_text": row["task_text"],
         "source_ids": json.loads(row["source_ids_json"]),
         "mode": row["mode"], "demo_fault": row["demo_fault"],
+        "llm_mode": row.get("llm_mode"),
         "max_repair_attempts": row["max_repair_attempts"],
         "defer_verification": bool(row["defer_verification"]),
         "status": row["status"], "phase": row["phase"],
@@ -180,10 +187,10 @@ def _remaining_budget(row, result):
     }
 
 
-def _config_for(mode: str) -> ProviderConfig:
+def _config_for(mode: str, llm_mode: str | None = None) -> ProviderConfig:
     if mode in {"demo_fixture", "mock_uploaded"}:
         return ProviderConfig(provider="mock", model="teaching-mock-v1")
-    configured = ProviderConfig.from_env()
+    configured = ProviderConfig.from_env(profile=llm_mode) if llm_mode else ProviderConfig.from_env()
     if mode == "llm" and configured.provider == "mock":
         raise ValueError("Real LLM is not configured")
     return configured
@@ -244,6 +251,9 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             raise HTTPException(409, "Состояние запуска изменилось. Обновите страницу.")
         return version
 
+    inflight_runs: dict[str, int] = {}
+    inflight_lock = Lock()
+
     def submit(run_id: str, version: int) -> None:
         def worker() -> None:
             run = store.get_run(run_id)
@@ -282,9 +292,10 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                 if any(item is None for item in source_items):
                     raise ValueError("Selected source was removed")
                 sources = _ordered_sources(source_items)
-                config = _config_for(run["mode"])
+                config = (_config_for(run["mode"], run["llm_mode"]) if run.get("llm_mode")
+                          else _config_for(run["mode"]))
                 if run["limits_json"]:
-                    config = ProviderConfig.model_validate(config.model_dump() | json.loads(run["limits_json"]))
+                    config = config.restore_settings(json.loads(run["limits_json"]))
                 else:
                     write(limits_json=json.dumps(config.budget_settings()))
                 provider = TracedProvider(
@@ -310,11 +321,13 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                                           "Model request started", model=model)
 
                 def model_call_finished(call: ProviderCall) -> None:
+                    trace_writer.usage(call)
                     write(usage_json=orchestrator.workflow.measured.stats.model_dump_json())
                     store.append_activity(
                         run_id, call.agent,
                         "model_call_failed" if call.error_code else "model_call_completed",
-                        "Model request failed" if call.error_code else "Model response received",
+                        (("Model request failed" if call.error_code else "Model response received")
+                         + (f"; fallback: {call.fallback_reason}" if call.fallback_reason else "")),
                         model=call.model, duration_ms=call.duration_ms,
                         input_tokens=call.prompt_tokens,
                         output_tokens=call.completion_tokens,
@@ -359,12 +372,15 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                                  trace_json=json.dumps([item.model_dump(mode="json")
                                                         for item in outcome.trace], ensure_ascii=False),
                                  result_json=outcome.model_dump_json(), usage_json=outcome.provider_stats.model_dump_json())
-                if (action == "analyze" or (reply and reply.revised_task)) and outcome.requirements:
+                if (action == "analyze" or (action == "clarify" and outcome.pause
+                        and outcome.pause.role in {"analyst", "architect"}) or (reply and reply.revised_task)) and outcome.requirements:
                     trace_writer.artifact("analyst", "извлечённые требования", {
                         "requirements": [item.model_dump(mode="json")
                                          for item in outcome.requirements.requirements],
                         "clarifications": [item.model_dump(mode="json")
                                            for item in outcome.requirements.clarifications],
+                        "clarification_answers": [item.model_dump(mode="json")
+                                                  for item in outcome.requirements.clarification_answers],
                     })
                 if action == "design" and outcome.architecture:
                     trace_writer.artifact("architect", "подтверждённый проект DAG", {
@@ -396,7 +412,24 @@ def create_app(data_root: Path | None = None) -> FastAPI:
                 if heartbeat_thread is not None:
                     heartbeat_thread.join(timeout=1)
 
-        executor.submit(worker)
+        def tracked_worker():
+            try:
+                worker()
+            finally:
+                with inflight_lock:
+                    inflight_runs[run_id] -= 1
+                    if not inflight_runs[run_id]:
+                        del inflight_runs[run_id]
+        with inflight_lock:
+            inflight_runs[run_id] = inflight_runs.get(run_id, 0) + 1
+        try:
+            executor.submit(tracked_worker)
+        except Exception:
+            with inflight_lock:
+                inflight_runs[run_id] -= 1
+                if not inflight_runs[run_id]:
+                    del inflight_runs[run_id]
+            raise
 
     @app.get("/api/health")
     def health():
@@ -413,19 +446,28 @@ def create_app(data_root: Path | None = None) -> FastAPI:
 
     @app.get("/api/capabilities")
     def capabilities():
+        llm_modes = {}
+        for choice in ("qwen", "deepseek", "hybrid"):
+            try:
+                ProviderConfig.from_env(profile=choice)
+                llm_modes[choice] = True
+            except ValueError:
+                llm_modes[choice] = False
         try:
             config = ProviderConfig.from_env()
             provider = config.provider
         except ValueError:
             provider = "invalid_configuration"
         return {
-            "provider": provider, "llm_available": provider in {"openai", "openai_compatible"},
-            "demo_available": True, "real_available": provider in {"openai", "openai_compatible"},
+            "provider": provider, "llm_available": provider in {"openai", "openai_compatible", "deepseek"} or any(llm_modes.values()),
+            "demo_available": True, "real_available": provider in {"openai", "openai_compatible", "deepseek"} or any(llm_modes.values()),
+            "llm_modes": llm_modes,
+            "fallback_available": bool(config.fallback) if provider != "invalid_configuration" else False,
             "demo_text": DemoMockProvider.DEMO_TEXT,
             "stock_text": DemoMockProvider.STOCK_TEXT,
             "max_upload_bytes": MAX_SOURCE_BYTES,
             "supported_operations": ["read", "select", "filter", "join", "calculate",
-                                     "aggregate", "cast", "compare"],
+                                     "aggregate", "cast", "compare", "project", "distinct"],
             "postgresql_available": False,
             "airflow_available": bool(os.getenv("PIPEVERIFY_AIRFLOW_TEST_API_URL")),
             "clickhouse_available": False,
@@ -458,6 +500,46 @@ def create_app(data_root: Path | None = None) -> FastAPI:
         project_or_404(project_id)
         return store.list_sources(project_id)
 
+    def deletion_preview(project_id, source_id=None):
+        try:
+            result = preview_deletion(store, project_id, source_id)
+            with inflight_lock:
+                active = set(inflight_runs)
+            if active:
+                result["blocked"] |= any(item["id"] in active and (source_id is None or
+                    source_id in json.loads(item["source_ids_json"])) for item in store.list_runs(project_id, limit=1000000))
+            return result
+        except DeletionError as error:
+            raise HTTPException(error.status, str(error)) from error
+
+    def perform_deletion(project_id, payload, source_id=None):
+        try:
+            with inflight_lock:
+                active = set(inflight_runs)
+            return delete_owned(store, project_id, payload.token, source_id, inflight=active)
+        except DeletionError as error:
+            raise HTTPException(error.status, str(error)) from error
+        except OSError as error:
+            raise HTTPException(409, "Не удалось удалить локальные файлы. Закройте использующие их программы и повторите удаление.") from error
+        except sqlite3.Error as error:
+            raise HTTPException(409, "Не удалось удалить связанные записи. Удаление отменено.") from error
+
+    @app.get("/api/projects/{project_id}/deletion")
+    def project_deletion_preview(project_id: str):
+        return deletion_preview(project_id)
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str, payload: DeleteConfirmation):
+        return perform_deletion(project_id, payload)
+
+    @app.get("/api/projects/{project_id}/sources/{source_id}/deletion")
+    def source_deletion_preview(project_id: str, source_id: str):
+        return deletion_preview(project_id, source_id)
+
+    @app.delete("/api/projects/{project_id}/sources/{source_id}")
+    def delete_source(project_id: str, source_id: str, payload: DeleteConfirmation):
+        return perform_deletion(project_id, payload, source_id)
+
     def add_content(project_id: str, filename: str, content: bytes, *, is_demo: bool):
         project_or_404(project_id)
         try:
@@ -473,6 +555,8 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             return store.add_source(project_id, source, count, is_demo)
         except FileExistsError as error:
             raise HTTPException(409, "A source with this filename already exists") from error
+        except FileNotFoundError as error:
+            raise HTTPException(409, "Проект уже удалён. Обновите список проектов.") from error
         except sqlite3.IntegrityError as error:
             path.unlink(missing_ok=True)
             raise HTTPException(409, "A source with this filename already exists") from error
@@ -937,8 +1021,14 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             except InputError as error:
                 raise HTTPException(422, str(error)) from error
         try:
-            config = (ProviderConfig(provider="mock", model="teaching-mock-v1")
-                      if payload.provider_mode == "mock" else ProviderConfig.from_env())
+            if payload.llm_mode and payload.provider_mode == "mock":
+                raise HTTPException(422, "LLM model selection requires real mode")
+            if payload.provider_mode == "mock":
+                config = ProviderConfig(provider="mock", model="teaching-mock-v1")
+            elif payload.llm_mode:
+                config = ProviderConfig.from_env(profile=payload.llm_mode)
+            else:
+                config = ProviderConfig.from_env()
         except ValueError as error:
             raise HTTPException(503, "LLM provider configuration is invalid") from error
         if payload.provider_mode == "real" and config.provider == "mock":
@@ -959,9 +1049,13 @@ def create_app(data_root: Path | None = None) -> FastAPI:
             raise HTTPException(422, "Fault injection is available only in mock mode")
         mode = ("demo_fixture" if all(item["is_demo"] for item in source_items)
                 else "mock_uploaded") if config.provider == "mock" else "llm"
-        record = store.create_run(project_id, payload.task_text, payload.source_ids,
+        try:
+            record = store.create_run(project_id, payload.task_text, payload.source_ids,
                                   mode, payload.demo_fault, payload.max_repair_attempts,
-                                  payload.defer_verification)
+                                  payload.defer_verification, llm_mode=payload.llm_mode,
+                                  limits=config.budget_settings() if payload.llm_mode else None, require_sources=True)
+        except (ValueError, sqlite3.IntegrityError) as error:
+            raise HTTPException(409, "Проект или выбранный источник уже изменён. Обновите список файлов.") from error
         store.append_activity(record["id"], "orchestrator", "queued", "analyze")
         submit(record["id"], record["run_version"])
         return _public_run(record)

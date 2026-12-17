@@ -408,6 +408,7 @@ def test_real_provider_contract_without_network(monkeypatch) -> None:
 
 def test_provider_configuration_from_environment(monkeypatch) -> None:
     monkeypatch.setattr("dotenv.load_dotenv", lambda **_kwargs: False)
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
     for name in ("LLM_PROVIDER", "LLM_MODEL", "LLM_API_KEY", "LLM_ENDPOINT",
                  "LLM_TEMPERATURE", "LLM_MAX_OUTPUT_TOKENS", "LLM_TOKEN_PARAMETER",
                  "LLM_JSON_MODE"):

@@ -11,6 +11,7 @@ import Verification from './pages/Verification'
 import Agents from './pages/Agents'
 import Results from './pages/Results'
 import LlmCalls from './pages/LlmCalls'
+import { statusLabel } from './components/StatusBadge'
 
 export const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, staleTime: 3000 } } })
 
@@ -32,6 +33,7 @@ function Shell() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     localStorage.setItem('pipeverify:theme', theme)
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#101825' : '#f6f8fc')
   }, [theme])
   useEffect(() => { if (projectId) localStorage.setItem('pipeverify:lastProject', projectId) }, [projectId])
   const project = useQuery({ queryKey: ['project', projectId], queryFn: () => api.project(projectId!), enabled: Boolean(projectId) })
@@ -47,22 +49,24 @@ function Shell() {
   const navHref = (segment: string) => contextProject ? `/projects/${contextProject}/${segment}${runId ? `?run=${runId}` : ''}` : '/projects'
 
   return <div className="app-shell">
+    <a className="skip-link" href="#main-content">Перейти к содержимому</a>
     <aside className="sidebar">
-      <Link to="/" className="brand"><span className="brand-mark"><span /></span><span><strong>PipeVerify</strong><small>AI WORKSPACE</small></span></Link>
+      <Link to="/" className="brand"><span className="brand-mark" aria-hidden="true"><span /></span><span><strong>PipeVerify<span className="brand-ai"> AI</span></strong><small>Данные под контролем</small></span></Link>
       <div className="sidebar-section-label">РАБОЧАЯ ОБЛАСТЬ</div>
       <nav className="sidebar-nav" aria-label="Главная навигация">
-        <Link to="/" className={`nav-link ${location.pathname === '/' ? 'active' : ''}`}><Gauge size={18} />Обзор</Link>
-        <Link to="/projects" className={`nav-link ${location.pathname === '/projects' ? 'active' : ''}`}><Boxes size={18} />Проекты</Link>
+        <Link to="/" aria-current={location.pathname === '/' ? 'page' : undefined} className={`nav-link ${location.pathname === '/' ? 'active' : ''}`}><Gauge size={18} />Обзор</Link>
+        <Link to="/projects" aria-current={location.pathname === '/projects' ? 'page' : undefined} className={`nav-link ${location.pathname === '/projects' ? 'active' : ''}`}><Boxes size={18} />Проекты</Link>
       </nav>
       <div className="sidebar-section-label sidebar-section-space">ТЕКУЩИЙ ПРОЕКТ</div>
       <nav className="sidebar-nav" aria-label="Навигация проекта">
         {workspaceLinks.map(item => <Link key={item.segment} to={navHref(item.segment)}
+          aria-current={location.pathname.endsWith(`/${item.segment}`) ? 'page' : undefined}
           className={`nav-link ${location.pathname.endsWith(`/${item.segment}`) ? 'active' : ''}`}>
           <item.icon size={18} />{item.label}
         </Link>)}
       </nav>
       <div className="sidebar-bottom">
-        <div className="engine-tile"><div className="engine-dot" /><div><strong>Ядро верификации</strong><small>Локальный DuckDB</small></div></div>
+        <div className="engine-tile"><ShieldCheck size={20} aria-hidden="true" /><div><strong>Независимая проверка</strong><small>Сверяем результат с правилами</small></div></div>
         <div className="sidebar-version">PIPEVERIFY AI <span>v0.1 · WEB</span></div>
       </div>
     </aside>
@@ -75,14 +79,14 @@ function Shell() {
             const next = new URLSearchParams(searchParams)
             next.set('run', event.target.value)
             setSearchParams(next)
-          }}>{runs.data.map(item => <option key={item.id} value={item.id}>{new Date(item.created_at).toLocaleString('ru-RU')} · {item.status}</option>)}</select><ChevronDown size={13} /></label> : null}
-          <span className={`provider-pill ${capabilities.data?.llm_available ? 'provider-live' : ''}`}><span />{capabilities.data?.llm_available ? 'LLM настроена' : 'Демо-режим'}</span>
+          }}>{runs.data.map(item => <option key={item.id} value={item.id}>{new Date(item.created_at).toLocaleString('ru-RU')} · {statusLabel(item.status)}</option>)}</select><ChevronDown size={13} /></label> : null}
+          <span className={`provider-pill ${capabilities.data?.llm_available ? 'provider-live' : ''}`} title="Доступность модели. Режим задачи выбирается в конструкторе."><span />{capabilities.data?.llm_available ? 'LLM настроена' : 'Демо-режим'}</span>
           <button className="icon-button theme-button" aria-label={theme === 'light' ? 'Включить тёмную тему' : 'Включить светлую тему'} onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
             {theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}
           </button>
         </div>
       </header>
-      <main className="content-area">
+      <main className="content-area" id="main-content" tabIndex={-1}>
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/projects" element={<Projects />} />

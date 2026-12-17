@@ -95,6 +95,20 @@ class Select(OperationBase):
     columns: list[Name] = Field(min_length=1)
 
 
+class Projection(StrictModel):
+    column: Name
+    alias: Name
+
+
+class Project(OperationBase):
+    kind: Literal["project"] = "project"
+    columns: list[Projection] = Field(min_length=1, max_length=100)
+
+
+class Distinct(OperationBase):
+    kind: Literal["distinct"] = "distinct"
+
+
 class Filter(OperationBase):
     kind: Literal["filter"] = "filter"
     column: Name
@@ -115,7 +129,7 @@ class Compare(OperationBase):
     """Numeric comparison, with no executable expression supplied by the caller."""
     kind: Literal["compare"] = "compare"
     column: Name
-    operator: Literal["gt", "gte", "lt", "lte"]
+    operator: Literal["eq", "gt", "gte", "lt", "lte"]
     value: Decimal = Field(allow_inf_nan=False, max_digits=38, decimal_places=10)
 
 
@@ -157,7 +171,7 @@ class Aggregate(StrictModel):
 
 class Group(OperationBase):
     kind: Literal["aggregate"] = "aggregate"
-    by: list[Name] = Field(min_length=1)
+    by: list[Name]
     aggregates: list[Aggregate] = Field(min_length=1)
 
 
@@ -169,7 +183,7 @@ class Cast(OperationBase):
     on_error: Literal["reject", "null"] = "reject"
 
 
-Operation = Annotated[Read | Select | Filter | Compare | Join | Derive | Group | Cast,
+Operation = Annotated[Read | Select | Project | Distinct | Filter | Compare | Join | Derive | Group | Cast,
                       Field(discriminator="kind")]
 
 
@@ -264,6 +278,64 @@ class StockRelation(StrictModel):
         return self
 
 
+class QueryRef(StrictModel):
+    """A qualified source column, or a previously declared calculated/aggregate alias."""
+    source: Name | None = None
+    column: Name
+
+
+class QueryJoin(StrictModel):
+    source: Name
+    how: Literal["inner", "left"]
+    left: QueryRef
+    right_column: Name
+
+
+class QueryPredicate(StrictModel):
+    column: QueryRef
+    operator: Literal["eq", "gt", "gte", "lt", "lte"]
+    value: str | int | Annotated[Decimal, Field(allow_inf_nan=False, max_digits=38, decimal_places=10)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_boolean(cls, value):
+        if isinstance(value, dict) and isinstance(value.get("value"), bool):
+            raise ValueError("a query literal cannot be boolean")
+        return value
+
+
+class QueryCalculation(StrictModel):
+    alias: Name
+    operator: Literal["multiply", "subtract"]
+    left: QueryRef
+    right: QueryRef
+    null_as_zero: bool = False
+
+
+class QueryAggregate(StrictModel):
+    function: Literal["sum", "count", "avg"]
+    column: QueryRef | None = None
+    alias: Name
+
+
+class QueryOutput(StrictModel):
+    column: QueryRef
+    alias: Name
+
+
+class QueryRelation(StrictModel):
+    """Confirmed desired result, independent of the architect's execution DAG."""
+    source: Name
+    joins: list[QueryJoin] = Field(default_factory=list, max_length=4)
+    calculations: list[QueryCalculation] = Field(default_factory=list, max_length=16)
+    filters: list[QueryPredicate] = Field(default_factory=list, max_length=30)
+    group_by: list[QueryRef] = Field(default_factory=list, max_length=16)
+    aggregates: list[QueryAggregate] = Field(default_factory=list, max_length=16)
+    having: list[QueryPredicate] = Field(default_factory=list, max_length=16)
+    columns: list[QueryOutput] = Field(min_length=1, max_length=32)
+    distinct: bool
+
+
 class ContractBase(StrictModel):
     id: Name
     target: Name
@@ -304,8 +376,8 @@ class LocalContract(ContractBase):
 class CrossStageContract(ContractBase):
     scope: Literal["cross_stage", "metamorphic"]
     rule: Literal["paid_revenue", "cancelled_order_invariance", "stock_balance",
-                  "receipt_increase", "shipment_decrease", "customer_metric"]
-    relation: CustomerMetricRelation | RevenueRelation | StockRelation
+                  "receipt_increase", "shipment_decrease", "customer_metric", "query_result"]
+    relation: CustomerMetricRelation | RevenueRelation | StockRelation | QueryRelation
 
     @model_validator(mode="after")
     def compatible_rule(self) -> CrossStageContract:
@@ -314,6 +386,7 @@ class CrossStageContract(ContractBase):
             ("metamorphic", "cancelled_order_invariance"),
             ("cross_stage", "stock_balance"),
             ("cross_stage", "customer_metric"),
+            ("cross_stage", "query_result"),
             ("metamorphic", "receipt_increase"),
             ("metamorphic", "shipment_decrease"),
         }:
@@ -323,6 +396,8 @@ class CrossStageContract(ContractBase):
             raise ValueError("contract rule and relation type are incompatible")
         if (self.rule == "customer_metric") != isinstance(self.relation, CustomerMetricRelation):
             raise ValueError("customer metric needs its own typed relation")
+        if (self.rule == "query_result") != isinstance(self.relation, QueryRelation):
+            raise ValueError("query result needs its own typed relation")
         return self
 
 

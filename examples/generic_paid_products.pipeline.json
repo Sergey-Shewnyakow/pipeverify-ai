@@ -1,0 +1,498 @@
+{
+  "format_version": "1.0",
+  "id": "generic_paid_products",
+  "sources": [
+    {
+      "id": "orders",
+      "kind": "csv",
+      "file": "orders.csv",
+      "connection_id": null,
+      "namespace": null,
+      "table": null,
+      "input_schema": {
+        "columns": [
+          {
+            "name": "order_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "customer_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "order_id"
+        ]
+      }
+    },
+    {
+      "id": "order_items",
+      "kind": "csv",
+      "file": "order_items.csv",
+      "connection_id": null,
+      "namespace": null,
+      "table": null,
+      "input_schema": {
+        "columns": [
+          {
+            "name": "order_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "quantity",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "unit_price",
+            "type": "decimal",
+            "nullable": false
+          }
+        ],
+        "grain": []
+      }
+    }
+  ],
+  "operations": [
+    {
+      "id": "query_step_0",
+      "inputs": [
+        "orders"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "order_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "customer_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "text",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "order_id"
+        ]
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "read"
+    },
+    {
+      "id": "query_step_1",
+      "inputs": [
+        "query_step_0"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "q_source_0_column_0",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_1_column_1",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_2_column_2",
+            "type": "text",
+            "nullable": false
+          }
+        ],
+        "grain": [
+          "q_source_0_column_0"
+        ]
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "project",
+      "columns": [
+        {
+          "column": "order_id",
+          "alias": "q_source_0_column_0"
+        },
+        {
+          "column": "customer_id",
+          "alias": "q_source_1_column_1"
+        },
+        {
+          "column": "status",
+          "alias": "q_source_2_column_2"
+        }
+      ]
+    },
+    {
+      "id": "query_step_2",
+      "inputs": [
+        "order_items"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "order_id",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "product",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "quantity",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "unit_price",
+            "type": "decimal",
+            "nullable": false
+          }
+        ],
+        "grain": []
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "read"
+    },
+    {
+      "id": "query_step_3",
+      "inputs": [
+        "query_step_2"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "q_source_3_column_0",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_4_column_1",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "q_source_5_column_2",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_6_column_3",
+            "type": "decimal",
+            "nullable": false
+          }
+        ],
+        "grain": []
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "project",
+      "columns": [
+        {
+          "column": "order_id",
+          "alias": "q_source_3_column_0"
+        },
+        {
+          "column": "product",
+          "alias": "q_source_4_column_1"
+        },
+        {
+          "column": "quantity",
+          "alias": "q_source_5_column_2"
+        },
+        {
+          "column": "unit_price",
+          "alias": "q_source_6_column_3"
+        }
+      ]
+    },
+    {
+      "id": "query_step_4",
+      "inputs": [
+        "query_step_1",
+        "query_step_3"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "q_source_0_column_0",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_1_column_1",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_2_column_2",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "q_source_3_column_0",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_4_column_1",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "q_source_5_column_2",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_6_column_3",
+            "type": "decimal",
+            "nullable": false
+          }
+        ],
+        "grain": []
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "join",
+      "how": "inner",
+      "left_on": "q_source_0_column_0",
+      "right_on": "q_source_3_column_0"
+    },
+    {
+      "id": "query_step_5",
+      "inputs": [
+        "query_step_4"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "q_source_0_column_0",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_1_column_1",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_2_column_2",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "q_source_3_column_0",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_4_column_1",
+            "type": "text",
+            "nullable": false
+          },
+          {
+            "name": "q_source_5_column_2",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "q_source_6_column_3",
+            "type": "decimal",
+            "nullable": false
+          }
+        ],
+        "grain": []
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "filter",
+      "column": "q_source_2_column_2",
+      "equals": "paid"
+    },
+    {
+      "id": "query_output",
+      "inputs": [
+        "query_step_5"
+      ],
+      "output_schema": {
+        "columns": [
+          {
+            "name": "product",
+            "type": "text",
+            "nullable": false
+          }
+        ],
+        "grain": []
+      },
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "kind": "project",
+      "columns": [
+        {
+          "column": "q_source_4_column_1",
+          "alias": "product"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "upstream": "orders",
+      "downstream": "query_step_0",
+      "position": 0
+    },
+    {
+      "upstream": "query_step_0",
+      "downstream": "query_step_1",
+      "position": 0
+    },
+    {
+      "upstream": "order_items",
+      "downstream": "query_step_2",
+      "position": 0
+    },
+    {
+      "upstream": "query_step_2",
+      "downstream": "query_step_3",
+      "position": 0
+    },
+    {
+      "upstream": "query_step_1",
+      "downstream": "query_step_4",
+      "position": 0
+    },
+    {
+      "upstream": "query_step_3",
+      "downstream": "query_step_4",
+      "position": 1
+    },
+    {
+      "upstream": "query_step_4",
+      "downstream": "query_step_5",
+      "position": 0
+    },
+    {
+      "upstream": "query_step_5",
+      "downstream": "query_output",
+      "position": 0
+    }
+  ],
+  "target": {
+    "id": "query_target",
+    "operation_id": "query_output",
+    "output_schema": {
+      "columns": [
+        {
+          "name": "product",
+          "type": "text",
+          "nullable": false
+        }
+      ],
+      "grain": []
+    }
+  },
+  "requirements": [
+    {
+      "id": "paid_products",
+      "text": "Return every order-item product belonging to an order with status paid"
+    }
+  ],
+  "contracts": [
+    {
+      "id": "query_result",
+      "target": "query_output",
+      "related_nodes": [
+        "orders",
+        "order_items",
+        "query_output"
+      ],
+      "requirement_ids": [
+        "paid_products"
+      ],
+      "provenance": {
+        "origin": "user",
+        "evidence": "User task: list products from paid orders, preserving repeated positions",
+        "status": "proposed",
+        "confirmed_by": null
+      },
+      "preconditions": [
+        {
+          "kind": "always",
+          "node_id": null
+        }
+      ],
+      "tolerance": "0",
+      "scope": "cross_stage",
+      "rule": "query_result",
+      "relation": {
+        "source": "orders",
+        "joins": [
+          {
+            "source": "order_items",
+            "how": "inner",
+            "left": {
+              "source": "orders",
+              "column": "order_id"
+            },
+            "right_column": "order_id"
+          }
+        ],
+        "calculations": [],
+        "filters": [
+          {
+            "column": {
+              "source": "orders",
+              "column": "status"
+            },
+            "operator": "eq",
+            "value": "paid"
+          }
+        ],
+        "group_by": [],
+        "aggregates": [],
+        "having": [],
+        "columns": [
+          {
+            "column": {
+              "source": "order_items",
+              "column": "product"
+            },
+            "alias": "product"
+          }
+        ],
+        "distinct": false
+      }
+    }
+  ]
+}

@@ -26,6 +26,10 @@ NODE_RUNTIME = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/depend
 
 def code_revision() -> str:
     digest = hashlib.sha256()
+    # A config/key change needs a fresh API process; only the digest is stored.
+    config_path = ROOT / ".env"
+    if config_path.is_file():
+        digest.update(config_path.read_bytes())
     for folder in ["agents", "backend", "webapi", "airflow_adapter", "frontend/src"]:
         for path in sorted((ROOT / folder).rglob("*")):
             if path.suffix not in {".py", ".ts", ".tsx", ".css"}:
@@ -63,7 +67,7 @@ def node_executable() -> str:
     raise RuntimeError("Node.js 22.12+ or 24+ is required. See README.md.")
 
 
-def dependencies() -> tuple[str, str]:
+def dependencies() -> tuple[str, str | None]:
     node = node_executable()
     for module in ["fastapi", "uvicorn", "duckdb", "dotenv"]:
         __import__(module)
@@ -73,7 +77,7 @@ def dependencies() -> tuple[str, str]:
     fallback = Path.home() / "AppData/Local/Programs/Ollama/ollama.exe"
     if not ollama and fallback.is_file():
         ollama = str(fallback)
-    if not ollama:
+    if not ollama and os.getenv("LLM_PROVIDER") != "deepseek":
         raise RuntimeError("Ollama is missing. See README.md.")
     return node, ollama
 
@@ -82,6 +86,8 @@ def main() -> None:
     if os.name != "nt":
         raise RuntimeError("This launcher is for Windows. See README.md for other systems.")
     os.chdir(ROOT)
+    from dotenv import load_dotenv
+    load_dotenv(ROOT / ".env", override=False)
     node, ollama = dependencies()
     if "--check" in sys.argv:
         print("Dependencies OK. No services started.", flush=True)
@@ -102,8 +108,6 @@ def main() -> None:
         except (OSError, ValueError, KeyError):
             pass
 
-    from dotenv import load_dotenv
-    load_dotenv(ROOT / ".env", override=False)
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
@@ -134,30 +138,14 @@ def main() -> None:
         raise RuntimeError("Service did not become ready: " + url + "; logs: " + str(logs))
 
     try:
-        print("Starting local model service...", flush=True)
-        try:
-            tags = get_json("http://127.0.0.1:11434/api/tags")
-            model_port = 11434
-        except (OSError, ValueError):
-            model_port = free_port(11434, list(range(11439, 11449)))
-            env["OLLAMA_HOST"] = f"127.0.0.1:{model_port}"
-            launch("ollama", [ollama, "serve"])
-            tags = wait_json(f"http://127.0.0.1:{model_port}/api/tags")
-        names = {model["name"] for model in tags["models"]}
-        model = "pipeverify-qwen3:4b"
-        if model not in names:
-            raise RuntimeError(f"Local model {model} is missing; no model was downloaded.")
-        env.update(
-            LLM_PROVIDER="openai_compatible", LLM_MODEL=model, LLM_API_KEY="ollama",
-            LLM_ENDPOINT=f"http://127.0.0.1:{model_port}/v1/chat/completions",
-            PIPEVERIFY_API_PROXY=f"http://127.0.0.1:{api_port}",
-        )
-        for key, value in {
-            "LLM_MAX_REQUESTS": "12", "LLM_MAX_TOTAL_TOKENS": "90000",
-            "LLM_MAX_OUTPUT_TOKENS": "3200", "LLM_TIMEOUT_SECONDS": "600",
-            "LLM_MAX_ELAPSED_SECONDS": "1200",
-        }.items():
-            env.setdefault(key, value)
+        if env.get("LLM_PROVIDER") == "deepseek":
+            from agents.provider import ProviderConfig
+            ProviderConfig.from_env()  # Validate the cloud config without calling the API.
+            model_port = None
+            print("Using configured DeepSeek model...", flush=True)
+        else:
+            model_port = prepare_ollama(env, ollama, launch, wait_json)
+        env["PIPEVERIFY_API_PROXY"] = f"http://127.0.0.1:{api_port}"
 
         print("Starting application API...", flush=True)
         launch("api", [sys.executable, "-m", "uvicorn", "webapi.app:app",
@@ -173,7 +161,7 @@ def main() -> None:
             raise RuntimeError("Website API proxy check failed.")
         capabilities = get_json(ui + "/api/capabilities")
         if not capabilities.get("llm_available"):
-            raise RuntimeError("Local model configuration is unavailable.")
+            raise RuntimeError("Model configuration is unavailable.")
         with urllib.request.urlopen(ui + "/projects", timeout=5) as response:
             if response.status != 200 or 'id="root"' not in response.read().decode("utf-8"):
                 raise RuntimeError("Website document check failed.")
@@ -189,6 +177,34 @@ def main() -> None:
             if process.poll() is None:
                 process.terminate()
         raise
+
+
+def prepare_ollama(env, ollama, launch, wait_json):
+    print("Starting local model service...", flush=True)
+    try:
+        tags = get_json("http://127.0.0.1:11434/api/tags")
+        model_port = 11434
+    except (OSError, ValueError):
+        model_port = free_port(11434, list(range(11439, 11449)))
+        env["OLLAMA_HOST"] = f"127.0.0.1:{model_port}"
+        launch("ollama", [ollama, "serve"])
+        tags = wait_json(f"http://127.0.0.1:{model_port}/api/tags")
+    names = {model["name"] for model in tags["models"]}
+    model = "pipeverify-qwen3:4b"
+    if model not in names:
+        raise RuntimeError(f"Local model {model} is missing; no model was downloaded.")
+    env.update(
+        LLM_PROVIDER="openai_compatible", LLM_MODEL=model, LLM_API_KEY="ollama",
+        LLM_ENDPOINT=f"http://127.0.0.1:{model_port}/v1/chat/completions",
+    )
+    for key, value in {
+        "LLM_MAX_REQUESTS": "12", "LLM_MAX_TOTAL_TOKENS": "90000",
+        "LLM_MAX_OUTPUT_TOKENS": "3200", "LLM_TIMEOUT_SECONDS": "600",
+        "LLM_MAX_ELAPSED_SECONDS": "1200",
+    }.items():
+        env.setdefault(key, value)
+
+    return model_port
 
 
 if __name__ == "__main__":

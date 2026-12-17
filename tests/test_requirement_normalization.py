@@ -110,6 +110,30 @@ def test_omitted_sentence_returns_to_analyst_instead_of_architecture():
     assert any("Москвы" in q.question for q in result.requirements.clarifications)
 
 
+def test_paid_product_listing_does_not_inherit_revenue_formula_or_grouping():
+    text = "Выведи какие товары были куплены у таких заказов статус paid"
+    result, _ = analyze(text, draft_for(text, [["paid_only", "order_join"]]))
+    assert result.status == "needs_clarification"
+    review = prepare_review(result.requirements)
+    assert review.oracle is None and review.parameters is None
+    assert {rule.kind for rule in review.rules} == {"filter", "join"}
+    assert all("quantity" not in gap and "SUM(" not in gap for gap in review.gaps)
+    clarification = result.requirements.clarifications[0]
+    assert "нет независимой проверки" in clarification.question
+    assert "формул" not in clarification.question
+    with pytest.raises(ValueError):
+        decide_review(result.requirements, ContractDecision(revision=review.revision, accept=True))
+
+
+def test_revenue_request_still_requires_an_explicit_line_value_formula():
+    text = "Посчитай выручку каждого клиента только по оплаченным заказам."
+    result, _ = analyze(text, draft_for(text, [["paid_only", "customer_total"]]))
+    review = prepare_review(result.requirements)
+    assert result.status == "needs_clarification"
+    assert review.oracle == "paid_revenue"
+    assert any("quantity" in gap and "unit_price" in gap for gap in review.gaps)
+
+
 def test_wrong_category_and_unresolved_parts_cannot_be_approved():
     text = "Считать только отменённые заказы. Умножь цену на количество и сложи суммы по клиентам."
     result, _ = analyze(text, draft_for(text, [["paid_only"], ["line_value", "customer_total"]]))

@@ -4,7 +4,7 @@ type Status = string | null | undefined
 
 const labels: Record<string, string> = {
   passed: 'Пройдено', completed: 'Завершён', violation: 'Нарушение',
-  infrastructure_error: 'Ошибка среды', failed: 'Ошибка',
+  infrastructure_error: 'Не удалось выполнить проверку', failed: 'Не удалось завершить',
   not_applicable: 'Неприменимо', not_executed: 'Не выполнено',
   verification_incomplete: 'Проверка не завершена', repair_refused: 'Исправление отклонено',
   repair_limit_exceeded: 'Лимит попыток', needs_clarification: 'Нужно уточнение',
@@ -13,6 +13,8 @@ const labels: Record<string, string> = {
   cancelled: 'Отменено', verified: 'Проверено', check_failed: 'Проверка не пройдена',
   inconclusive: 'Нет заключения', not_tested: 'Не проверено',
 }
+
+export function statusLabel(status: Status) { return labels[status || ''] || status || 'Нет данных' }
 
 export function verificationState(status?: string | null): 'verified' | 'check_failed' | 'inconclusive' | 'not_tested' {
   if (!status) return 'not_tested'
@@ -33,7 +35,7 @@ export function toneForStatus(status: Status): 'success' | 'danger' | 'warning' 
 export function StatusBadge({ status, compact = false }: { status: Status; compact?: boolean }) {
   const tone = toneForStatus(status)
   const Icon = tone === 'success' ? Check : tone === 'danger' ? X : tone === 'warning' ? AlertCircle : tone === 'active' ? Clock3 : status === 'not_applicable' ? Minus : CircleHelp
-  return <span className={`status-badge status-${tone} ${compact ? 'status-compact' : ''}`} title={status || 'Нет статуса'}>
-    <Icon size={compact ? 12 : 14} strokeWidth={2.4} />{!compact && <span>{labels[status || ''] || status || 'Нет данных'}</span>}
+  return <span className={`status-badge status-${tone} ${compact ? 'status-compact' : ''}`} title={labels[status || ''] || status || 'Нет данных'} aria-label={compact ? labels[status || ''] || status || 'Нет данных' : undefined}>
+    <Icon size={compact ? 12 : 14} strokeWidth={2.4} aria-hidden="true" />{!compact && <span>{labels[status || ''] || status || 'Нет данных'}</span>}
   </span>
 }

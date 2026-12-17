@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agents.provider import DemoMockProvider
 from backend.demo import demo_pipeline
 from backend.models import PipelineSpec
 from webapi.app import create_app
+
+
+@pytest.fixture(autouse=True)
+def isolated_mock_configuration(monkeypatch):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda **kwargs: False)
+    for key in list(os.environ):
+        if key.startswith(("LLM_", "QWEN_", "DEEPSEEK_", "PIPEVERIFY_LLM_", "PIPEVERIFY_DEEPSEEK_")) or key == "OPENAI_API_KEY":
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
 
 
 def test_stock_demo_api_exposes_actual_report_and_contract_provenance(tmp_path):

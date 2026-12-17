@@ -38,7 +38,7 @@ class PipelineDeveloper:
         notes = []
         if (assess_with_model and self.provider is not None
                 and self.provider.config.provider != "mock"):
-            response = self.provider.complete(CompletionRequest(
+            assessment = self.provider.complete_validated(CompletionRequest(
                 agent="developer",
                 system_prompt=(
                     "You are the Pipeline Developer. The validated IR has already been compiled "
@@ -52,8 +52,7 @@ class PipelineDeveloper:
                 user_payload={**({"clarification_answers": clarification} if clarification else {}),
                               "pipeline_spec": checked.model_dump(mode="json"),
                               "compiled_stage_ids": list(stage_sql)},
-            ))
-            assessment = DeveloperAssessment.model_validate_json(response.content)
+            ), DeveloperAssessment.model_validate_json)
             if not assessment.feasible:
                 return DeveloperResult(status="needs_clarification", pipeline_id=checked.id,
                                        clarifications=assessment.clarifications,

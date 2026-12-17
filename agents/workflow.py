@@ -11,7 +11,7 @@ from backend.models import Source
 
 from .models import (
     AgentError, AgentRun, ArchitectureProposal, ConfirmedRequirements, ContractReview,
-    ProviderCall, RequirementsSpec, TraceEvent,
+    ProviderCall, RequirementsSpec, TraceEvent, AnalystAnswer,
 )
 from .provider import (
     LLMProvider, MeteredProvider, ProviderConfig, ProviderError, provider_from_config,
@@ -24,6 +24,7 @@ class FlowState(TypedDict, total=False):
     request_id: str
     text: str
     sources: list[dict]
+    clarification_answers: list[dict]
     confirmed: dict
     contract_review: dict | None
     requirements: dict
@@ -68,7 +69,8 @@ class AgentWorkflow:
         calls_before = len(self.measured.stats.calls)
         try:
             sources = [Source.model_validate(item) for item in state["sources"]]
-            requirements = self.analyst.analyze(state["request_id"], state["text"], sources)
+            requirements = self.analyst.analyze(state["request_id"], state["text"], sources,
+                clarification_answers=state.get("clarification_answers"))
         except ProviderError as error:
             issue = AgentError(agent="analyst", code=error.code, message=str(error))
         except ValidationError as error:
@@ -117,7 +119,7 @@ class AgentWorkflow:
                 "trace": trace}
 
     def analyze(self, request_id: str, text: str,
-                sources: list[Source]) -> AgentRun:
+                sources: list[Source], *, clarification_answers: list[AnalystAnswer] | None = None) -> AgentRun:
         # Source is a strict schema-only type; table records are not an accepted field.
         try:
             checked = [Source.model_validate(item) for item in sources]
@@ -129,6 +131,8 @@ class AgentWorkflow:
         final = self.graph.invoke({
             "phase": "analysis", "request_id": request_id, "text": text,
             "sources": [source.model_dump(mode="json") for source in checked],
+            "clarification_answers": [AnalystAnswer.model_validate(item).model_dump(mode="json")
+                                      for item in (clarification_answers or [])],
             "trace": [], "errors": [],
         })
         return AgentRun(

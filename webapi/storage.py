@@ -74,6 +74,7 @@ class Store:
             for name, definition in {
                 "run_version": "INTEGER NOT NULL DEFAULT 0", "owner": "TEXT", "command_json": "TEXT",
                 "usage_json": "TEXT", "limits_json": "TEXT",
+                "llm_mode": "TEXT",
             }.items():
                 if name not in columns:
                     con.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
@@ -261,25 +262,33 @@ class Store:
 
     def create_run(self, project_id: str, task_text: str, source_ids: list[str],
                    mode: str, demo_fault: str | None, max_repair_attempts: int,
-                   defer_verification: bool = False) -> dict:
+                   defer_verification: bool = False, *, llm_mode: str | None = None,
+                   limits: dict | None = None, require_sources: bool = False) -> dict:
         now = _now()
         item = {
             "id": f"run_{uuid4().hex}", "project_id": project_id, "task_text": task_text,
             "source_ids_json": json.dumps(source_ids), "mode": mode,
             "demo_fault": demo_fault, "max_repair_attempts": max_repair_attempts,
             "defer_verification": int(defer_verification),
+            "llm_mode": llm_mode, "limits_json": json.dumps(limits) if limits is not None else None,
             "owner": self.owner, "run_version": 0, "command_json": json.dumps({"action": "analyze"}),
             "status": "queued", "phase": "analyst", "trace_json": "[]",
             "result_json": None, "error": None, "created_at": now, "updated_at": now,
         }
         with self.connection() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if require_sources:
+                available = {row[0] for row in con.execute("SELECT id FROM sources WHERE project_id=?", (project_id,))}
+                if not set(source_ids).issubset(available):
+                    raise ValueError("Выбранный источник уже удалён. Обновите список файлов.")
             con.execute("""INSERT INTO runs
                 (id, project_id, task_text, source_ids_json, mode, demo_fault,
                  max_repair_attempts, defer_verification, status, phase, trace_json, result_json,
-                 error, created_at, updated_at, owner, command_json)
+                 error, created_at, updated_at, owner, command_json, llm_mode, limits_json)
                 VALUES (:id, :project_id, :task_text, :source_ids_json, :mode,
                         :demo_fault, :max_repair_attempts, :defer_verification, :status, :phase,
-                        :trace_json, :result_json, :error, :created_at, :updated_at, :owner, :command_json)
+                        :trace_json, :result_json, :error, :created_at, :updated_at, :owner, :command_json,
+                        :llm_mode, :limits_json)
             """, item)
         return item
 

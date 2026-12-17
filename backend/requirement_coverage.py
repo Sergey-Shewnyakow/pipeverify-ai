@@ -7,7 +7,7 @@ import json
 import re
 from typing import TypedDict
 
-from .models import Contract, CrossStageContract, CustomerMetricRelation, PipelineSpec, RevenueRelation, StockRelation
+from .models import Contract, CrossStageContract, CustomerMetricRelation, PipelineSpec, RevenueRelation, StockRelation, QueryRelation
 from .verification import VerificationCheck, VerificationStatus, combined_status
 
 
@@ -199,6 +199,12 @@ def requirement_coverage(spec: PipelineSpec, checks: list[VerificationCheck]) ->
                 and contract.provenance.confirmed):
             continue
         relation = contract.relation
+        if isinstance(relation, QueryRelation):
+            actual = {check.id: check for check in checks if check.contract_id == contract.id}
+            outcome = _evaluate(contract.id, (contract.id,), actual)
+            for req_id in contract.requirement_ids:
+                observations[req_id] = outcome
+            continue
         evidence = evidence_catalog(relation, contract.id)
         actual = {check.id: check for check in checks if check.contract_id == contract.id}
         for req_id in contract.requirement_ids:

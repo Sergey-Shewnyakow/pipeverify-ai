@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .models import Cast, Column, Compare, Derive, Filter, Group, Join, Pipeline, Read, Schema, Select
+from .models import Cast, Column, Compare, Derive, Distinct, Filter, Group, Join, Pipeline, Project, Read, Schema, Select
 from .spec_validation import topological_operations
 
 
@@ -66,6 +66,11 @@ def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
                 raise CompilationError("duplicate selected column")
             _same(columns, op.output_schema, op.id)
             body = f"SELECT {', '.join(ident(name) for name in op.columns)} FROM {table}"
+        elif isinstance(op, Project):
+            fields = [f"{ident(item.column)} AS {ident(item.alias)}" for item in op.columns]
+            body = f"SELECT {', '.join(fields)} FROM {table}"
+        elif isinstance(op, Distinct):
+            body = f"SELECT DISTINCT * FROM {table}"
         elif isinstance(op, Filter):
             column = _require(inputs[0], op.column)
             if (column.type in {"text", "date", "datetime"}) != isinstance(op.equals, str):
@@ -75,7 +80,7 @@ def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
             _same(filtered, op.output_schema, op.id)
             body = f"SELECT * FROM {table} WHERE {ident(op.column)} = {literal(op.equals)}"
         elif isinstance(op, Compare):
-            operator = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[op.operator]
+            operator = {"eq": "=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[op.operator]
             body = (f"SELECT * FROM {table} WHERE {ident(op.column)} {operator} "
                     f"CAST('{format(op.value, 'f')}' AS DECIMAL(38,10))")
         elif isinstance(op, Join):
@@ -116,7 +121,10 @@ def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
             if op.null_as_zero:
                 expression = [f"COALESCE({name}, 0)" for name in expression]
             operator = "*" if op.multiply is not None else "-"
-            body = f"SELECT *, {expression[0]} {operator} {expression[1]} AS {ident(op.name)} FROM {table}"
+            sql_expression = f"{expression[0]} {operator} {expression[1]}"
+            if result_type == "decimal":
+                sql_expression = f"CAST({sql_expression} AS DECIMAL(38,10))"
+            body = f"SELECT *, {sql_expression} AS {ident(op.name)} FROM {table}"
         elif isinstance(op, Cast):
             source = _require(inputs[0], op.column)
             new = Column(name=op.name, type=op.to_type,
@@ -148,11 +156,13 @@ def compile_pipeline(pipeline: Pipeline, result_id: str | None = None) -> str:
                     if agg.function == "avg":
                         expression = _decimal_average(ident(source.name))
                     result_type = "decimal" if agg.function == "avg" else source.type
-                    nullable = source.nullable
+                    nullable = source.nullable or not op.by
                 output.append(Column(name=agg.alias, type=result_type, nullable=nullable))
                 expressions.append(f"{expression} AS {ident(agg.alias)}")
             _same(output, op.output_schema, op.id)
-            body = f"SELECT {', '.join(expressions)} FROM {table} GROUP BY {', '.join(ident(name) for name in op.by)}"
+            body = f"SELECT {', '.join(expressions)} FROM {table}"
+            if op.by:
+                body += f" GROUP BY {', '.join(ident(name) for name in op.by)}"
         else:
             raise CompilationError(f"unsupported operation: {op.id}")
         ctes.append(f"{ident(op.id)} AS ({body})")

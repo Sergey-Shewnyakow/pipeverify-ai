@@ -251,6 +251,7 @@ def test_api_advertises_configured_openai_mode(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     from webapi.app import create_app
 
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
     monkeypatch.setenv("LLM_PROVIDER", "openai")
     monkeypatch.setenv("LLM_MODEL", "test-model")
     monkeypatch.setenv("OPENAI_API_KEY", "test-secret")

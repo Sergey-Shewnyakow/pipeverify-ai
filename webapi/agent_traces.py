@@ -36,6 +36,7 @@ class AgentTraceWriter:
         self.directory = data_root / "agent_traces" / run_id
         self.run_id = run_id
         self._secrets = set()
+        self._last_calls = {}
 
     def _call(self, call_id: str, **fields) -> None:
         if not CALL_ID.fullmatch(call_id):
@@ -94,23 +95,34 @@ class AgentTraceWriter:
     def request(self, request: CompletionRequest, config: ProviderConfig) -> str:
         self.path(request.agent)
         call_id = uuid4().hex[:12]
+        self._last_calls[request.agent] = call_id
         if config.api_key:
             self._secrets.add(config.api_key.get_secret_value())
         payload_value = redact(request.user_payload, self._secrets)
         system_prompt = redact(request.system_prompt, self._secrets)
         payload = json.dumps(payload_value, ensure_ascii=False, indent=2)
         self._call(call_id, id=call_id, agent=request.agent, provider=config.provider, model=config.model,
+                   fallback_reason=request.fallback_reason,
                    started_at=_now(), finished_at=None, status="pending", system_prompt=system_prompt,
                    user_payload=payload_value, response=None, error_code=None, duration_ms=None,
                    input_tokens=None, output_tokens=None, legacy=False)
         self._append(request.agent,
             f"## {_now()} — запрос модели `{call_id}`\n"
             f"- Провайдер: {config.provider}\n- Модель: {config.model}\n"
+            + (f"- Причина переключения: {request.fallback_reason}\n" if request.fallback_reason else "") +
             "- Системная инструкция (отправлена модели):\n\n"
             f"{_block(system_prompt)}\n\n"
             "- Вход агента / пользовательское сообщение (отправлено модели):\n\n"
             f"{_block(payload)}\n\n")
         return call_id
+
+    def usage(self, call) -> None:
+        call_id = self._last_calls.get(call.agent)
+        if call_id:
+            self._call(call_id, cost_usd=str(call.cost_usd) if call.cost_usd is not None else None,
+                       usage_estimated=call.usage_estimated, input_tokens=call.prompt_tokens,
+                       output_tokens=call.completion_tokens, error_code=call.error_code,
+                       status="failed" if call.error_code else "completed")
 
     def response(self, agent: str, call_id: str, response: CompletionResponse,
                  duration_ms: float) -> None:

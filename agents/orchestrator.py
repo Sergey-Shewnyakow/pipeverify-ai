@@ -20,7 +20,7 @@ from .developer import PipelineDeveloper
 from .models import (
     AgentError, AgentMetric, AgentRun, Clarification, ClarificationExchange, RunPause, ClarificationReply,
     ConfirmedRequirements, Counterexample, CycleAttempt, DeveloperResult, OrchestrationResult,
-    PipelineVersion, ProviderCall, ReportEvidence, TraceEvent,
+    PipelineVersion, ProviderCall, ReportEvidence, TraceEvent, AnalystAnswer,
 )
 from .provider import LLMProvider, ProviderConfig, ProviderError
 from .contract_review import bind_review, decide_review, prepare_review
@@ -58,6 +58,7 @@ class PipelineOrchestrator:
             stop_after_compile: bool = False,
             timeout_seconds: float = 10.0,
             previous_result: OrchestrationResult | None = None,
+            clarification_answers: list[AnalystAnswer] | None = None,
             on_progress: Callable[[TraceEvent], None] | None = None) -> OrchestrationResult:
         trace: list[TraceEvent] = list(previous_result.trace) if previous_result else []
         metrics: list[AgentMetric] = list(previous_result.metrics) if previous_result else []
@@ -80,7 +81,7 @@ class PipelineOrchestrator:
         else:
             before = len(self.workflow.measured.stats.calls)
             started = time.perf_counter()
-            analysis = self.workflow.analyze(request_id, text, sources)
+            analysis = self.workflow.analyze(request_id, text, sources, clarification_answers=clarification_answers)
             metrics.append(_provider_metric(self.workflow, "analyst", before, started))
             trace.extend(analysis.trace)
             if on_progress:
@@ -188,8 +189,12 @@ class PipelineOrchestrator:
             pause = validate_reply(state, reply)
             exchange = ClarificationExchange(pause=pause, reply=reply)
             state.exchanges.append(exchange)
-            if reply.revised_task:
-                # An edited business task starts a fresh branch and cannot inherit an approval.
+            if reply.revised_task or pause.role == "analyst":
+                # Analyst answers change requirements and always return to human confirmation.
+                analyst_answers = [] if reply.revised_task else [
+                    *state.requirements.clarification_answers,
+                    *[AnalystAnswer(question_id=q.id, question=q.question, answer=reply.answers[q.id].strip())
+                      for q in pause.questions]]
                 trace = list(state.trace)
 
                 def forward(item: TraceEvent) -> None:
@@ -199,8 +204,9 @@ class PipelineOrchestrator:
                         on_progress(item)
 
                 forward(_event(trace, "orchestrator", "clarification_answered", pause.id))
-                result = self.run(state.request_id, reply.revised_task.strip(), state.requirements.sources,
-                                  data_dir, on_progress=forward)
+                task = reply.revised_task.strip() if reply.revised_task else state.requirements.original_text
+                result = self.run(state.request_id, task, state.requirements.sources,
+                                  data_dir, on_progress=forward, clarification_answers=analyst_answers)
                 result.prior_branches = [*previous.prior_branches, previous.model_copy(update={"prior_branches": []})]
                 result.exchanges = state.exchanges
                 result.metrics = state.metrics + result.metrics
@@ -452,7 +458,7 @@ def run_pause(state: OrchestrationResult) -> RunPause | None:
             role, stage, questions = "developer", "compile", attempt.developer.clarifications
         else:
             role, stage, questions = "analyst", "analysis", state.requirements.clarifications
-        expected = "revised_task" if role == "analyst" else "question_answers"
+        expected = "question_answers"
     else:
         commands = {
             "awaiting_confirmation": ("architect", "design", "contract_decision",
@@ -483,7 +489,8 @@ def validate_reply(state: OrchestrationResult, reply: ClarificationReply | None)
     if reply.revised_task is not None:
         if not reply.revised_task.strip() or reply.answers:
             raise ValueError("Укажите полное обновлённое задание отдельно от технических ответов.")
-    elif (pause.expected_answer != "question_answers" or set(reply.answers) != {q.id for q in pause.questions}
+    elif ((pause.expected_answer != "question_answers" and pause.role != "analyst")
+          or set(reply.answers) != {q.id for q in pause.questions}
           or any(not answer.strip() for answer in reply.answers.values())):
         raise ValueError("Требуется ответ на каждый вопрос текущей паузы.")
     return pause

@@ -6,10 +6,10 @@ import type { AgentActivityEvent, TraceEvent } from '../types'
 import { useWorkspaceRun } from '../useWorkspace'
 
 const agents = [
-  { id: 'analyst', name: 'Requirements Analyst', description: 'Извлекает требования и обнаруживает неоднозначности.', icon: BrainCircuit },
-  { id: 'architect', name: 'Pipeline Architect', description: 'Строит типизированную спецификацию DAG.', icon: GitBranch },
-  { id: 'developer', name: 'Pipeline Developer', description: 'Компилирует разрешённые операции в SQL.', icon: Code2 },
-  { id: 'verifier', name: 'Verification Agent', description: 'Анализирует нарушения и предлагает ограниченные исправления.', icon: ShieldCheck },
+  { id: 'analyst', name: 'Аналитик задач', description: 'Извлекает требования и обнаруживает неоднозначности.', icon: BrainCircuit },
+  { id: 'architect', name: 'Проектировщик', description: 'Составляет план обработки по подтверждённым правилам.', icon: GitBranch },
+  { id: 'developer', name: 'Разработчик', description: 'Помогает подготовить преобразования для компилятора SQL.', icon: Code2 },
+  { id: 'verifier', name: 'Помощник по исправлениям', description: 'Анализирует нарушения и предлагает ограниченные исправления.', icon: ShieldCheck },
 ] as const
 
 type TimelineEvent = Pick<AgentActivityEvent, 'agent' | 'event' | 'detail'> &
@@ -82,7 +82,7 @@ export default function Agents() {
           })}</div>
           <section className="surface-card agent-outputs">
             <div className="section-header"><div><div className="eyebrow">АРТЕФАКТЫ</div>
-              <h2>Что передали агенты</h2><p>Структурированные ответы и предложения модели. Вердикт даёт только VerificationEngine.</p></div></div>
+              <h2>Что передали агенты</h2><p>Структурированные ответы и предложения модели. Итоговый статус определяет независимый движок проверки.</p></div></div>
             <div className="agent-output-grid">
               <div><strong>1. Требования</strong>
                 {run?.requirements?.requirements.length ? run.requirements.requirements.map(item =>

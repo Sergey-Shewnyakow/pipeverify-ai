@@ -162,6 +162,7 @@ def test_cli_resumes_committed_proposal_without_repeating_verifier(tmp_path, mon
 
     output = tmp_path / "run.json"
     base = ["pipeverify", "--output", str(output)]
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
     monkeypatch.setenv("LLM_PROVIDER", "mock")
     monkeypatch.setattr(sys, "argv", base)
     assert main() == 0
